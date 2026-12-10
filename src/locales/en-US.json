@@ -1,0 +1,8 @@
+{
+  "name": "Realtime Sync Server",
+  "connection": "Server connection",
+  "url": "Server URL",
+  "token": "Access token",
+  "namespace": "Namespace",
+  "namespaceHint": "Use a namespace authorized by the server. Leave empty for default."
+}

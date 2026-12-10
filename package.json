@@ -1,0 +1,33 @@
+{
+  "name": "tau-plugin-sync-server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "packageManager": "pnpm@11.9.0",
+  "scripts": {
+    "check": "tsc --noEmit",
+    "test": "vitest run",
+    "test:e2e": "vitest run --config e2e/vitest.config.ts --silent=passed-only",
+    "build": "pnpm check && node package.mjs",
+    "install:local": "node install-local.mjs",
+    "test:server": "cd server && go test -race ./...",
+    "build:server": "cd server && CGO_ENABLED=0 go build -o bin/tau-sync-server ./cmd/tau-sync-server"
+  },
+  "dependencies": {
+    "@tau/plugins": "npm:@xiongtao.xt/tau-plugins@0.77.0",
+    "react": "19.2.0",
+    "react-dom": "19.2.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/react": "19.2.0",
+    "@types/react-dom": "19.2.0",
+    "typescript": "7.0.2",
+    "vitest": "^3.2.4",
+    "esbuild": "0.25.12",
+    "adm-zip": "0.5.16",
+    "ws": "^8.18.3",
+    "@types/ws": "^8.18.1"
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "name": "即時同步服務",
+  "connection": "伺服器連線",
+  "url": "伺服器位址",
+  "token": "存取權杖",
+  "namespace": "空間",
+  "namespaceHint": "與伺服器授權的空間一致，留空使用 default。"
+}

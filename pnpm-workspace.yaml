@@ -1,0 +1,7 @@
+packages: []
+allowBuilds:
+  esbuild: true
+  "@google/genai": false
+  protobufjs: false
+minimumReleaseAgeExclude:
+  - "@xiongtao.xt/tau-plugins@0.77.0"

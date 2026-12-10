@@ -1,0 +1,340 @@
+import type {
+  PluginWebSocket,
+  SyncChangeBatch,
+  SyncProvider,
+  SyncWatchCallbacks,
+  SyncWatchHandle,
+} from "@tau/plugins";
+
+interface Config {
+  url: string;
+  token: string;
+  namespace: string;
+}
+function parse(value: unknown): Config {
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    throw new Error("SYNC_CONFIG_INVALID");
+  const input = value as Record<string, unknown>;
+  if (
+    typeof input.url !== "string" ||
+    typeof input.token !== "string" ||
+    !input.token ||
+    /[\r\n]/.test(input.token)
+  )
+    throw new Error("SYNC_CONFIG_INVALID");
+  let url: URL;
+  try {
+    url = new URL(input.url);
+  } catch {
+    throw new Error("SYNC_SERVER_URL_INVALID");
+  }
+  if (
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash ||
+    !(
+      url.protocol === "https:" ||
+      (url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname))
+    )
+  )
+    throw new Error("SYNC_SERVER_URL_REQUIRES_TLS");
+  const namespace =
+    typeof input.namespace === "string" && input.namespace ? input.namespace : "default";
+  if (!/^[a-zA-Z0-9_-]{1,128}$/.test(namespace)) throw new Error("SYNC_NAMESPACE_INVALID");
+  return { url: url.href.replace(/\/?$/, "/"), token: input.token, namespace };
+}
+function key(name: string): string {
+  if (
+    !name ||
+    name.length > 4096 ||
+    /[\\:\u0000-\u001f\u007f]/.test(name) ||
+    name.split("/").some(part => !part || part === "." || part === "..")
+  )
+    throw new Error("SYNC_OBJECT_KEY_INVALID");
+  return name.split("/").map(encodeURIComponent).join("/");
+}
+export class SyncServerProvider implements SyncProvider {
+  constructor(
+    private readonly config: Config,
+    private readonly fetcher: typeof globalThis.fetch,
+    private readonly websocket: PluginWebSocket
+  ) {}
+  private url(path: string): URL {
+    return new URL(path, this.config.url);
+  }
+  private async request(path: string, init: RequestInit = {}): Promise<Response> {
+    const headers = new Headers(init.headers);
+    headers.set("Authorization", `Bearer ${this.config.token}`);
+    headers.set("X-Tau-Namespace", this.config.namespace);
+    try {
+      return await this.fetcher(this.url(path), {
+        ...init,
+        headers,
+        signal: AbortSignal.timeout(30_000),
+      });
+    } catch {
+      throw new Error("SYNC_NETWORK_UNAVAILABLE");
+    }
+  }
+  private async checked(path: string, init: RequestInit = {}): Promise<Response> {
+    const response = await this.request(path, init);
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new Error(`SYNC_HTTP_${response.status}`);
+    }
+    return response;
+  }
+  private async json<T>(response: Response): Promise<T> {
+    try {
+      return (await response.json()) as T;
+    } catch {
+      throw new Error("SYNC_RESPONSE_INVALID");
+    }
+  }
+  uploadFile(name: string, content: Uint8Array): Promise<boolean> {
+    return this.put(name, content, false);
+  }
+  createFileIfAbsent(name: string, content: Uint8Array): Promise<boolean> {
+    return this.put(name, content, true);
+  }
+  private async put(name: string, bytes: Uint8Array, immutable: boolean): Promise<boolean> {
+    const response = await this.request(`v1/objects/${key(name)}`, {
+      method: "PUT",
+      body: new Blob([new Uint8Array(bytes)]),
+      headers: immutable ? { "If-None-Match": "*" } : undefined,
+    });
+    await response.body?.cancel().catch(() => undefined);
+    if (immutable && response.status === 412) return false;
+    if (!response.ok) throw new Error(`SYNC_HTTP_${response.status}`);
+    return true;
+  }
+  async downloadFile(name: string): Promise<Uint8Array> {
+    const response = await this.checked(`v1/objects/${key(name)}`);
+    try {
+      return new Uint8Array(await response.arrayBuffer());
+    } catch {
+      throw new Error("SYNC_RESPONSE_INCOMPLETE");
+    }
+  }
+  async fileExists(name: string): Promise<boolean> {
+    const response = await this.request(`v1/objects/${key(name)}`, { method: "HEAD" });
+    await response.body?.cancel().catch(() => undefined);
+    if (response.status === 404) return false;
+    if (!response.ok) throw new Error(`SYNC_HTTP_${response.status}`);
+    return true;
+  }
+  async listFiles(prefix = "") {
+    if (prefix) key(prefix.replace(/\/$/, ""));
+    const files: {
+      path: string;
+      name: string;
+      size: number;
+      hash?: string;
+      lastModified?: number;
+    }[] = [];
+    const cursors = new Set<string>();
+    let after = "";
+    do {
+      const search = new URLSearchParams({ prefix, limit: "256", ...(after ? { after } : {}) });
+      const response = await this.checked(`v1/objects?${search}`);
+      const page = await this.json<{ files?: unknown; next?: unknown }>(response);
+      if (
+        !page ||
+        !Array.isArray(page.files) ||
+        page.files.length > 256 ||
+        typeof page.next !== "string"
+      )
+        throw new Error("SYNC_LIST_INVALID");
+      for (const entry of page.files) {
+        if (
+          !entry ||
+          typeof entry !== "object" ||
+          typeof entry.path !== "string" ||
+          !entry.path.startsWith(prefix) ||
+          (after && entry.path <= after) ||
+          !Number.isSafeInteger(entry.size) ||
+          entry.size < 0
+        )
+          throw new Error("SYNC_LIST_INVALID");
+        key(entry.path);
+        files.push({
+          path: entry.path,
+          name: entry.path.split("/").at(-1)!,
+          size: entry.size,
+          ...(typeof entry.hash === "string" ? { hash: entry.hash } : {}),
+          ...(typeof entry.lastModified === "number" ? { lastModified: entry.lastModified } : {}),
+        });
+      }
+      after = page.next;
+      if (after && (cursors.has(after) || !page.files.length)) throw new Error("SYNC_LIST_STALLED");
+      if (after) cursors.add(after);
+    } while (after);
+    if (new Set(files.map(file => file.path)).size !== files.length)
+      throw new Error("SYNC_LIST_DUPLICATED");
+    return files;
+  }
+  async deleteObjects(names: readonly string[]) {
+    if (names.length > 256 || new Set(names).size !== names.length)
+      throw new Error("SYNC_DELETE_INVALID");
+    names.forEach(key);
+    const response = await this.checked("v1/objects/delete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ names }),
+    });
+    const value = await this.json<{ deleted?: unknown }>(response);
+    if (
+      !value ||
+      !Array.isArray(value.deleted) ||
+      value.deleted.length !== names.length ||
+      new Set(value.deleted).size !== names.length ||
+      value.deleted.some(name => typeof name !== "string" || !names.includes(name))
+    )
+      throw new Error("SYNC_DELETE_INVALID");
+    return { deleted: value.deleted as string[] };
+  }
+  async listChanges(cursor?: string): Promise<SyncChangeBatch> {
+    if (cursor !== undefined && (!cursor || cursor.length > 4096))
+      throw new Error("SYNC_CURSOR_INVALID");
+    const search = new URLSearchParams({ limit: "256", ...(cursor ? { cursor } : {}) });
+    const response = await this.checked(`v1/changes?${search}`);
+    const batch = await this.json<SyncChangeBatch>(response);
+    if (
+      !batch ||
+      typeof batch.cursor !== "string" ||
+      !batch.cursor ||
+      batch.cursor.length > 4096 ||
+      !Array.isArray(batch.changes) ||
+      batch.changes.length > 256 ||
+      (batch.hasMore !== undefined && typeof batch.hasMore !== "boolean") ||
+      (batch.resetRequired !== undefined && typeof batch.resetRequired !== "boolean")
+    )
+      throw new Error("SYNC_CHANGES_INVALID");
+    for (const change of batch.changes) {
+      if (
+        !change ||
+        (change.type !== "put" && change.type !== "delete") ||
+        typeof change.path !== "string"
+      )
+        throw new Error("SYNC_CHANGES_INVALID");
+      key(change.path);
+    }
+    return batch;
+  }
+  watch(callbacks: SyncWatchCallbacks): SyncWatchHandle {
+    let stopped = false,
+      attempt = 0,
+      controller: AbortController | undefined;
+    let retry: ReturnType<typeof setTimeout> | undefined,
+      deadline: ReturnType<typeof setTimeout> | undefined;
+    let closing: Promise<void> | undefined;
+    const pendingSockets = new Set<Promise<void>>();
+    const state = (value: "connected" | "reconnecting" | "disconnected") => {
+      if (!stopped) callbacks.onState(value);
+    };
+    const connect = () => {
+      if (stopped || callbacks.signal.aborted) return;
+      state("reconnecting");
+      controller = new AbortController();
+      const scope = controller;
+      const failed = () => {
+        if (stopped || scope !== controller || retry !== undefined) return;
+        clearTimeout(deadline);
+        scope.abort();
+        state("reconnecting");
+        const delay =
+          Math.min(1000 * 2 ** Math.min(attempt++, 5), 30_000) * (0.8 + Math.random() * 0.4);
+        retry = setTimeout(() => {
+          retry = undefined;
+          connect();
+        }, delay);
+      };
+      try {
+        const url = this.url("v1/ws");
+        url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+        const current = this.websocket.connect(url.href, [], { signal: scope.signal });
+        const released = new Promise<void>(resolve =>
+          current.addEventListener("close", () => resolve(), { once: true })
+        );
+        pendingSockets.add(released);
+        void released.then(() => pendingSockets.delete(released));
+        let authenticated = false,
+          idleMilliseconds = 45_000;
+        const arm = (milliseconds: number) => {
+          clearTimeout(deadline);
+          deadline = setTimeout(failed, milliseconds);
+        };
+        arm(10_000);
+        current.addEventListener("open", () => {
+          if (stopped || scope !== controller) return;
+          current.send(
+            JSON.stringify({
+              type: "auth",
+              token: this.config.token,
+              namespace: this.config.namespace,
+            })
+          );
+        });
+        current.addEventListener("message", event => {
+          if (stopped || scope !== controller) return;
+          try {
+            if (typeof event.data !== "string" || event.data.length > 4096) throw new Error();
+            const message = JSON.parse(event.data) as { type?: unknown; heartbeatMs?: unknown };
+            if (message.type === "authenticated" && !authenticated) {
+              if (
+                typeof message.heartbeatMs === "number" &&
+                Number.isSafeInteger(message.heartbeatMs) &&
+                message.heartbeatMs > 0
+              )
+                idleMilliseconds = Math.min(
+                  2_147_483_647,
+                  Math.max(45_000, message.heartbeatMs * 3)
+                );
+              authenticated = true;
+              attempt = 0;
+              arm(idleMilliseconds);
+              state("connected");
+            } else if (message.type === "ping" && authenticated) {
+              arm(idleMilliseconds);
+              current.send(JSON.stringify({ type: "pong" }));
+            } else if (message.type === "change" && authenticated) {
+              arm(idleMilliseconds);
+              callbacks.onChange();
+            } else throw new Error();
+          } catch {
+            failed();
+          }
+        });
+        current.addEventListener("error", failed);
+        current.addEventListener("close", failed);
+      } catch {
+        failed();
+      }
+    };
+    const close = (): Promise<void> => {
+      if (closing) return closing;
+      stopped = true;
+      clearTimeout(retry);
+      clearTimeout(deadline);
+      callbacks.signal.removeEventListener("abort", aborted);
+      controller?.abort();
+      closing = Promise.all([...pendingSockets]).then(() => undefined);
+      return closing;
+    };
+    const aborted = () => {
+      void close();
+    };
+    callbacks.signal.addEventListener("abort", aborted, { once: true });
+    if (callbacks.signal.aborted) void close();
+    else connect();
+    return { close };
+  }
+}
+export function createSyncServerProvider(
+  config: unknown,
+  fetch: typeof globalThis.fetch,
+  websocket: PluginWebSocket
+): SyncServerProvider {
+  return new SyncServerProvider(parse(config), fetch, websocket);
+}

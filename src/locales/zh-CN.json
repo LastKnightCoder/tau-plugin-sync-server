@@ -1,0 +1,8 @@
+{
+  "name": "实时同步服务",
+  "connection": "服务器连接",
+  "url": "服务器地址",
+  "token": "访问令牌",
+  "namespace": "空间",
+  "namespaceHint": "与服务端授权的空间一致，留空使用 default。"
+}

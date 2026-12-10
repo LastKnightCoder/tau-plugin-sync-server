@@ -1,0 +1,7 @@
+node_modules
+dist/
+.env
+.tau-sync-data/
+server/tau-sync-server
+server/bin/
+coverage/

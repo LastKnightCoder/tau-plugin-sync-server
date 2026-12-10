@@ -1,0 +1,24 @@
+{
+  "id": "tau.sync-server",
+  "name": "实时同步服务",
+  "description": "连接自部署的实时同步服务，通过安全连接与实时通知同步多台设备。",
+  "categories": ["sync"],
+  "keywords": ["同步", "WebSocket", "自部署"],
+  "locales": ["zh-CN", "zh-TW", "en-US"],
+  "i18n": {
+    "zh-TW": {
+      "name": "即時同步服務",
+      "description": "連接自行部署的即時同步服務，透過物件傳輸與即時通知同步多台裝置。"
+    },
+    "en-US": {
+      "name": "Realtime Sync Server",
+      "description": "Sync your devices through a self-hosted object server with realtime notifications."
+    }
+  },
+  "version": "0.1.0",
+  "targets": {
+    "desktop": { "minAppVersion": "0.75.2" },
+    "android": { "minAppVersion": "0.10.1" },
+    "ios": { "minAppVersion": "0.10.1" }
+  }
+}
