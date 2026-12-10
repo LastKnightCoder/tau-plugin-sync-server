@@ -1,0 +1,27 @@
+services:
+  sync:
+    build:
+      context: .
+      dockerfile: server/Dockerfile
+    restart: unless-stopped
+    env_file: "${TAU_SYNC_ENV_FILE:-.env}"
+    environment:
+      TAU_SYNC_ADDR: ":8080"
+      TAU_SYNC_DATA_DIR: /data
+    ports:
+      - "${TAU_SYNC_BIND:-127.0.0.1}:${TAU_SYNC_PORT:-8080}:8080"
+    volumes:
+      - sync-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    stop_grace_period: 15s
+    healthcheck:
+      test: [CMD, /tau-sync-server, -healthcheck]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+volumes:
+  sync-data:
