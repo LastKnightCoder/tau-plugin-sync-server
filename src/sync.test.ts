@@ -165,3 +165,44 @@ it("拒绝越权空间与不安全配置，错误不回显访问令牌", async (
   );
   await expect(untrusted.listChanges()).rejects.toThrow(/^SYNC_RESPONSE_INVALID$/);
 });
+
+// 公网 8 MiB 附件持续有进展时，固定 30 秒控制请求期限曾令冷启动永久重试。
+it("大对象响应越过控制请求期限后仍可完整接收", async () => {
+  vi.useFakeTimers();
+  const timeout = vi.spyOn(AbortSignal, "timeout").mockImplementation(milliseconds => {
+    const controller = new AbortController();
+    setTimeout(
+      () => controller.abort(new DOMException("Transfer timed out", "TimeoutError")),
+      milliseconds
+    );
+    return controller.signal;
+  });
+  try {
+    const fetcher: typeof fetch = async (_input, init) =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            init?.signal?.addEventListener("abort", () => controller.error(init.signal?.reason), {
+              once: true,
+            });
+            setTimeout(() => {
+              if (init?.signal?.aborted) return;
+              controller.enqueue(new Uint8Array([0, 255, 128]));
+              controller.close();
+            }, 45_000);
+          },
+        })
+      );
+    const client = createSyncServerProvider({ url, token }, fetcher, network);
+    const received = client.downloadFile("slow/chunk.bin").then(
+      value => ({ value }),
+      error => ({ error })
+    );
+    await vi.advanceTimersByTimeAsync(45_000);
+    expect(await received).toEqual({ value: new Uint8Array([0, 255, 128]) });
+  } finally {
+    timeout.mockRestore();
+    vi.clearAllTimers();
+    vi.useRealTimers();
+  }
+});

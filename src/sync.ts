@@ -63,7 +63,11 @@ export class SyncServerProvider implements SyncProvider {
   private url(path: string): URL {
     return new URL(path, this.config.url);
   }
-  private async request(path: string, init: RequestInit = {}): Promise<Response> {
+  private async request(
+    path: string,
+    init: RequestInit = {},
+    timeoutMs = 30_000
+  ): Promise<Response> {
     const headers = new Headers(init.headers);
     headers.set("Authorization", `Bearer ${this.config.token}`);
     headers.set("X-Tau-Namespace", this.config.namespace);
@@ -71,14 +75,18 @@ export class SyncServerProvider implements SyncProvider {
       return await this.fetcher(this.url(path), {
         ...init,
         headers,
-        signal: AbortSignal.timeout(30_000),
+        signal: AbortSignal.timeout(timeoutMs),
       });
     } catch {
       throw new Error("SYNC_NETWORK_UNAVAILABLE");
     }
   }
-  private async checked(path: string, init: RequestInit = {}): Promise<Response> {
-    const response = await this.request(path, init);
+  private async checked(
+    path: string,
+    init: RequestInit = {},
+    timeoutMs = 30_000
+  ): Promise<Response> {
+    const response = await this.request(path, init, timeoutMs);
     if (!response.ok) {
       await response.body?.cancel().catch(() => undefined);
       throw new Error(`SYNC_HTTP_${response.status}`);
@@ -99,18 +107,23 @@ export class SyncServerProvider implements SyncProvider {
     return this.put(name, content, true);
   }
   private async put(name: string, bytes: Uint8Array, immutable: boolean): Promise<boolean> {
-    const response = await this.request(`v1/objects/${key(name)}`, {
-      method: "PUT",
-      body: new Blob([new Uint8Array(bytes)]),
-      headers: immutable ? { "If-None-Match": "*" } : undefined,
-    });
+    const response = await this.request(
+      `v1/objects/${key(name)}`,
+      {
+        method: "PUT",
+        body: new Blob([new Uint8Array(bytes)]),
+        headers: immutable ? { "If-None-Match": "*" } : undefined,
+      },
+      300_000
+    );
     await response.body?.cancel().catch(() => undefined);
     if (immutable && response.status === 412) return false;
     if (!response.ok) throw new Error(`SYNC_HTTP_${response.status}`);
     return true;
   }
   async downloadFile(name: string): Promise<Uint8Array> {
-    const response = await this.checked(`v1/objects/${key(name)}`);
+    // Public 8 MiB chunks can take longer than the control-request deadline on a slow link.
+    const response = await this.checked(`v1/objects/${key(name)}`, {}, 300_000);
     try {
       return new Uint8Array(await response.arrayBuffer());
     } catch {
