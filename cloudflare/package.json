@@ -1,0 +1,25 @@
+{
+  "name": "tau-sync-cloudflare",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "check": "tsc --noEmit",
+    "test": "vitest run --config vitest.config.ts",
+    "test:e2e": "vitest run --config test/engine.config.ts",
+    "verify:plugin": "node test/verify-plugin.mjs",
+    "dev": "wrangler dev --local",
+    "build": "wrangler deploy --dry-run --outdir .output"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20261210.1",
+    "@types/node": "^24.0.0",
+    "@types/ws": "^8.18.1",
+    "esbuild": "0.25.12",
+    "miniflare": "5.20261208.1",
+    "typescript": "7.0.2",
+    "vitest": "3.2.7",
+    "wrangler": "4.173.1",
+    "ws": "^8.18.3"
+  }
+}

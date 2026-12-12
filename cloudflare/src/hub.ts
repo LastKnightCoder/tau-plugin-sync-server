@@ -1,0 +1,266 @@
+import { DurableObject } from "cloudflare:workers";
+import { Authenticator, bearer } from "./auth";
+import { loadConfig, type Config, type Env } from "./config";
+import { Metadata } from "./metadata";
+import { failure, log, record } from "./protocol";
+
+interface Attachment {
+  authenticated: boolean;
+  namespace?: string;
+  credentialDigest?: string;
+  lastActivityAt: number;
+  nextPingAt: number;
+  authDeadline: number;
+  pending: number;
+  closed: boolean;
+}
+
+export class SyncHub extends DurableObject<Env> {
+  private readonly metadata: Metadata;
+  private readonly config: Config;
+  private readonly auth: Authenticator;
+  private readonly rates = new Map<string, { at: number; count: number }>();
+  private scheduling: Promise<void> = Promise.resolve();
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    this.config = loadConfig(env);
+    this.auth = new Authenticator(this.config);
+    this.metadata = new Metadata(ctx.storage);
+  }
+  private sockets(): WebSocket[] {
+    return this.ctx.getWebSockets().filter(socket => !this.attachment(socket).closed);
+  }
+  private attachment(socket: WebSocket): Attachment {
+    return socket.deserializeAttachment() as Attachment;
+  }
+  private close(socket: WebSocket, code: number, reason: string): void {
+    const attachment = this.attachment(socket);
+    if (attachment.closed) return;
+    attachment.closed = true;
+    socket.serializeAttachment(attachment);
+    try {
+      socket.close(code, reason);
+      log("socket_closed", reason, code);
+    } catch {
+      log("socket_closed", "send_unavailable", code);
+    }
+  }
+  private send(socket: WebSocket, message: object): void {
+    const attachment = this.attachment(socket);
+    // Bound unacknowledged notifications even though workerd exposes no bufferedAmount.
+    if (attachment.closed) return;
+    if (++attachment.pending > 64) {
+      this.close(socket, 1013, "resubscribe_required");
+      return;
+    }
+    socket.serializeAttachment(attachment);
+    try {
+      socket.send(JSON.stringify(message));
+    } catch {
+      this.close(socket, 1013, "resubscribe_required");
+    }
+  }
+  private broadcast(namespace: string): void {
+    for (const socket of this.sockets()) {
+      const attachment = this.attachment(socket);
+      if (attachment.authenticated && attachment.namespace === namespace)
+        this.send(socket, { type: "change" });
+    }
+  }
+  private schedule(): Promise<void> {
+    this.scheduling = this.scheduling.catch(() => undefined).then(() => this.scheduleNext());
+    return this.scheduling;
+  }
+  private async scheduleNext(): Promise<void> {
+    let next = this.metadata.nextMaintenance(this.config.retentionMs);
+    for (const socket of this.sockets()) {
+      const attachment = this.attachment(socket);
+      const due = attachment.authenticated
+        ? Math.min(attachment.nextPingAt, attachment.lastActivityAt + this.config.idleTimeoutMs)
+        : attachment.authDeadline;
+      next = next === null ? due : Math.min(next, due);
+    }
+    if (next === null) await this.ctx.storage.deleteAlarm();
+    else {
+      const existing = await this.ctx.storage.getAlarm();
+      if (existing === null || existing > next)
+        await this.ctx.storage.setAlarm(Math.max(Date.now() + 1, next));
+    }
+  }
+  admit(ip: string, exempt: boolean): boolean {
+    this.metadata.record({ requests: 1 });
+    if (exempt) return true;
+    const now = Date.now();
+    if (this.rates.size >= 10_000) {
+      for (const [key, value] of this.rates) if (now - value.at >= 1000) this.rates.delete(key);
+      if (this.rates.size >= 10_000 && !this.rates.has(ip)) return false;
+    }
+    let entry = this.rates.get(ip);
+    if (!entry || now - entry.at >= 1000) {
+      entry = { at: now, count: 0 };
+      this.rates.set(ip, entry);
+    }
+    return ++entry.count <= this.config.rateLimit;
+  }
+  record(delta: { errors?: number; uploadedBytes?: number; downloadedBytes?: number }): void {
+    this.metadata.record(delta);
+  }
+  metrics() {
+    return { ...this.metadata.metrics(), connections: this.sockets().length };
+  }
+  ready(): boolean {
+    return this.ctx.storage.sql.exec("SELECT 1 AS ready").one().ready === 1;
+  }
+  async beginUpload(namespace: string): Promise<string> {
+    const blob = this.metadata.beginUpload(namespace);
+    await this.schedule();
+    return blob;
+  }
+  async abandon(blobKey: string): Promise<void> {
+    this.metadata.abandon(blobKey);
+    await this.schedule();
+  }
+  async put(
+    namespace: string,
+    key: string,
+    blobKey: string,
+    size: number,
+    hash: string,
+    immutable: boolean
+  ) {
+    const result = this.metadata.put(namespace, key, blobKey, size, hash, immutable);
+    if (result.changed) this.broadcast(namespace);
+    await this.schedule();
+    return result;
+  }
+  async delete(namespace: string, names: string[]): Promise<void> {
+    if (this.metadata.delete(namespace, names)) this.broadcast(namespace);
+    await this.schedule();
+  }
+  list(namespace: string, prefix: string, after: string, limit: number) {
+    return this.metadata.list(namespace, prefix, after, limit);
+  }
+  async changes(namespace: string, cursor: string, limit: number) {
+    this.metadata.prune(Date.now() - this.config.retentionMs);
+    const result = this.metadata.changes(namespace, cursor, limit);
+    await this.schedule();
+    return result;
+  }
+  async acquire(namespace: string, key: string) {
+    const object = this.metadata.acquire(namespace, key);
+    await this.schedule();
+    return object;
+  }
+  async release(lease: string): Promise<void> {
+    this.metadata.release(lease);
+    await this.schedule();
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    if (new URL(request.url).search) return failure(400, "invalid_socket_query");
+    if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket")
+      return failure(400, "invalid_socket_upgrade");
+    if (this.sockets().length >= this.config.maxConnections)
+      return failure(503, "connection_limit");
+    const pair = new WebSocketPair();
+    const now = Date.now(),
+      token = bearer(request.headers);
+    const attachment: Attachment = {
+      authenticated: false,
+      lastActivityAt: now,
+      nextPingAt: now + this.config.heartbeatMs,
+      authDeadline: now + this.config.authTimeoutMs,
+      pending: 0,
+      closed: false,
+      ...(token === undefined ? {} : { credentialDigest: this.auth.digest(token) }),
+    };
+    this.ctx.acceptWebSocket(pair[1]);
+    pair[1].serializeAttachment(attachment);
+    await this.schedule();
+    return new Response(null, { status: 101, webSocket: pair[0] });
+  }
+  async webSocketMessage(socket: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    const attachment = this.attachment(socket);
+    if (attachment.closed) return;
+    let frame: unknown;
+    try {
+      if (typeof message !== "string" || new TextEncoder().encode(message).length > 4096)
+        throw new Error();
+      frame = JSON.parse(message);
+      if (!record(frame)) throw new Error();
+      if (!attachment.authenticated) {
+        if (
+          Date.now() >= attachment.authDeadline ||
+          frame.type !== "auth" ||
+          typeof frame.namespace !== "string"
+        )
+          throw new Error();
+        const allowed =
+          attachment.credentialDigest !== undefined
+            ? this.auth.authorizeDigest(attachment.credentialDigest, frame.namespace)
+            : typeof frame.token === "string" && this.auth.authorize(frame.token, frame.namespace);
+        if (!allowed) {
+          log("socket_rejected", "unauthorized", 1008);
+          this.close(socket, 1008, "unauthorized");
+          await this.schedule();
+          return;
+        }
+        attachment.authenticated = true;
+        attachment.namespace = frame.namespace;
+        delete attachment.credentialDigest;
+        attachment.lastActivityAt = Date.now();
+        attachment.nextPingAt = Date.now() + this.config.heartbeatMs;
+        socket.serializeAttachment(attachment);
+        this.send(socket, { type: "authenticated", heartbeatMs: this.config.heartbeatMs });
+      } else {
+        if (frame.type !== "pong") throw new Error();
+        attachment.lastActivityAt = Date.now();
+        attachment.pending = 0;
+        socket.serializeAttachment(attachment);
+      }
+    } catch {
+      log("socket_rejected", "invalid_frame", 1008);
+      this.close(socket, 1008, "invalid_frame");
+    }
+    await this.schedule();
+  }
+  async webSocketClose(socket: WebSocket, code: number): Promise<void> {
+    this.close(socket, [1000, 1001, 1008, 1013].includes(code) ? code : 1000, "closed");
+    await this.schedule();
+  }
+  async webSocketError(socket: WebSocket): Promise<void> {
+    this.close(socket, 1013, "resubscribe_required");
+    await this.schedule();
+  }
+
+  async alarm(): Promise<void> {
+    const now = Date.now();
+    for (const socket of this.sockets()) {
+      const attachment = this.attachment(socket);
+      if (!attachment.authenticated && now >= attachment.authDeadline)
+        this.close(socket, 1008, "authentication_required");
+      else if (attachment.authenticated) {
+        if (now - attachment.lastActivityAt >= this.config.idleTimeoutMs)
+          this.close(socket, 1008, "idle_timeout");
+        else if (now >= attachment.nextPingAt) {
+          attachment.nextPingAt = now + this.config.heartbeatMs;
+          socket.serializeAttachment(attachment);
+          this.send(socket, { type: "ping" });
+        }
+      }
+    }
+    this.metadata.prune(now - this.config.retentionMs);
+    this.metadata.expire(now);
+    try {
+      const blobs = this.metadata.garbageBatch();
+      if (blobs.length) {
+        await this.env.BLOBS.delete(blobs);
+        this.metadata.forget(blobs);
+      }
+    } catch {
+      log("gc_retry", "storage_unavailable", 500);
+    }
+    await this.schedule();
+  }
+}

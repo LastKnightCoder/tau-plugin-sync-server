@@ -1,0 +1,5 @@
+# Local example only. Generate your own token with: openssl rand -hex 32
+TAU_SYNC_TOKEN=local-development-only-replace-this-token-00000000
+TAU_SYNC_NAMESPACE=default
+# Optional JSON map from tokens (>=32 UTF-8 bytes) to authorized namespaces:
+# TAU_SYNC_TOKENS='{"local-development-second-token-00000000":["shared","private"]}'

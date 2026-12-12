@@ -1,0 +1,38 @@
+name = "tau-sync"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = false
+preview_urls = false
+
+# Replace with a hostname in your Cloudflare-managed DNS zone. No path or wildcard.
+routes = [{ pattern = "sync.example.com", custom_domain = true }]
+
+[[r2_buckets]]
+binding = "BLOBS"
+bucket_name = "tau-sync-blobs"
+
+[[durable_objects.bindings]]
+name = "HUB"
+class_name = "SyncHub"
+
+# Keep this migration and the singleton name stable on subsequent deployments.
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SyncHub"]
+
+[vars]
+TAU_SYNC_NAMESPACE = "default"
+TAU_SYNC_RETENTION = "168h"
+TAU_SYNC_AUTH_TIMEOUT = "5s"
+TAU_SYNC_HEARTBEAT = "15s"
+TAU_SYNC_IDLE_TIMEOUT = "45s"
+# <= 96 MiB, below the 100 MB request ceiling on the smallest Cloudflare plans.
+TAU_SYNC_MAX_OBJECT_BYTES = "100663296"
+TAU_SYNC_RATE_LIMIT = "500"
+TAU_SYNC_MAX_CONNECTIONS = "1024"
+
+# Tokens belong in `wrangler secret put`, never in [vars]. Disable access logs:
+# request URLs may contain invalid credentials supplied by a caller.
+[observability]
+enabled = false

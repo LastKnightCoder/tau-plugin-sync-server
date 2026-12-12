@@ -4,6 +4,13 @@
 
 ## 1. 部署服务端
 
+两种方式使用相同的 HTTP / WebSocket 协议，客户端填写相应的服务器地址即可：
+
+- **方式一：Docker / Go 自有服务器（`server/`）**：按下文启动，持久状态保存在自己的磁盘。
+- **方式二：Cloudflare Workers + R2 自定义域名（`cloudflare/`）**：按 [Cloudflare 部署指南](cloudflare/README.md) 的五步配置域名、R2 和 Secret；无需自备服务器，SQLite Durable Object 管理索引和实时连接。
+
+### 方式一：Docker / Go 自有服务器
+
 先准备独立随机令牌，并保存到只有自己能读取的 `.env`。令牌只授权配置中的空间，不要与其他服务共用。
 
 ```sh
@@ -14,7 +21,7 @@ openssl rand -hex 32
 
 把生成的值填入 `.env` 的 `TAU_SYNC_TOKEN`，然后选择以下一种方式启动。
 
-### Docker
+#### Docker
 
 需要 Docker Engine 与 Compose 插件。仓库根目录执行：
 
@@ -26,7 +33,7 @@ curl --fail http://127.0.0.1:8080/readyz
 
 数据保存在 `sync-data` 命名卷。容器以 UID 10001 运行，默认只映射宿主回环端口；反向代理可以连接该端口。停止用 `docker compose down`，保留卷；不要加 `-v`，否则会删除服务端数据。
 
-### 脚本
+#### 脚本
 
 需要 Go 1.26 或支持自动下载该工具链的 Go 安装，不需要 Node 或 CGO：
 
@@ -36,7 +43,7 @@ curl --fail http://127.0.0.1:8080/readyz
 
 脚本读取根目录 `.env`、编译独立二进制并以前台进程启动。`Ctrl-C` 或 `SIGTERM` 会关闭连接、排空 HTTP 请求并关闭索引。可由 systemd 等进程管理器运行此脚本；服务工作目录和数据目录必须可写。健康检查与 Docker 相同。
 
-### 公网 HTTPS/WSS
+#### 公网 HTTPS/WSS
 
 客户端只允许公网 HTTPS/WSS，HTTP/WS 仅用于本机回环测试。下面使用 Caddy 自动管理证书，替换为自己已解析的域名：
 
@@ -48,11 +55,15 @@ sync.example.com {
 
 Caddy 会处理 WebSocket 升级。若使用 Nginx，需要透传 `Upgrade` 与 `Connection`，并让代理空闲超时大于 `TAU_SYNC_IDLE_TIMEOUT`。不要记录请求体或 Authorization；不要把 Token 放入 URL、代理访问日志或命令行参数。
 
-### 空间与多令牌
+#### 空间与多令牌
 
 `TAU_SYNC_NAMESPACE` 默认为 `default`。也可以设置 `TAU_SYNC_TOKENS` 为 JSON 映射，给不同令牌不同空间，例如每个成员使用独立令牌并共享同一空间。映射里的每个真实令牌都至少 32 字符；使用多个令牌时清空不需要的 `TAU_SYNC_TOKEN`。撤销令牌后重启服务，旧连接会断开并重新鉴权。
 
 完整配置项及默认值见 [.env.example](.env.example)。变更日志保留期默认 168 小时，过期游标会要求客户端完整核对，不删除当前对象。备份时保留整个数据目录，包括 SQLite 与 blobs；使用停机备份或具备 SQLite 一致性保证的快照，不能只复制正在写入的 `index.db`。失败／中断写入可能留下未引用字节，不能自行按文件时间删除 blobs。
+
+### 方式二：Cloudflare Workers + R2 自定义域名
+
+进入 [cloudflare/](cloudflare/README.md)，按指南部署独立 Worker。对象字节保存在私有 R2 桶，索引、变更日志和 WebSocket 连接由 SQLite Durable Object 管理；只需在 Tau 中改填 Worker 的自定义域名。该项目独立安装依赖、独立部署，不进入插件 ZIP，默认单对象上限为 96 MiB。切换服务不会自动迁移原有服务端数据。
 
 ## 2. 在 Tau 安装并配置插件
 

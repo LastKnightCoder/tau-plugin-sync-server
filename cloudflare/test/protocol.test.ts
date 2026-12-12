@@ -1,0 +1,551 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createHash } from "node:crypto";
+import { runtime, token, otherToken } from "./runtime";
+import { hubName } from "../src/protocol";
+import { loadConfig } from "../src/config";
+import NodeWebSocket from "ws";
+
+let app: Awaited<ReturnType<typeof runtime>>;
+beforeEach(async () => {
+  app = await runtime();
+});
+afterEach(async () => {
+  await app.mf.dispose();
+});
+const hash = (bytes: Uint8Array | string) => createHash("sha256").update(bytes).digest("hex");
+const put = (
+  key: string,
+  body = key,
+  namespace = "default",
+  credential = token,
+  immutable = false
+) =>
+  app.request(
+    `/v1/objects/${key}`,
+    { method: "PUT", body, headers: immutable ? { "If-None-Match": "*" } : {} },
+    namespace,
+    credential
+  );
+const changes = async (cursor?: string, namespace = "default", credential = token, limit = 256) =>
+  (
+    await app.request(
+      `/v1/changes?${new URLSearchParams({ ...(cursor ? { cursor } : {}), limit: String(limit) })}`,
+      {},
+      namespace,
+      credential
+    )
+  ).json() as Promise<{
+    changes: { path: string; type: string }[];
+    cursor: string;
+    hasMore?: boolean;
+    resetRequired?: boolean;
+  }>;
+const error = async (
+  response: Awaited<ReturnType<typeof app.request>>,
+  status: number,
+  code: string
+) => {
+  expect(response.status).toBe(status);
+  expect(await response.json()).toEqual({ error: code });
+};
+async function socket(namespace = "default", credential = token, header?: string) {
+  const response = await app.mf.dispatchFetch("http://localhost/v1/ws", {
+    headers: { Upgrade: "websocket", ...(header ? { Authorization: `Bearer ${header}` } : {}) },
+  });
+  expect(response.status).toBe(101);
+  const ws = response.webSocket;
+  if (!ws) throw new Error("upgrade missing socket");
+  const messages: { type: string; heartbeatMs?: number }[] = [];
+  const closed: number[] = [];
+  ws.accept();
+  ws.addEventListener("message", event => messages.push(JSON.parse(String(event.data))));
+  ws.addEventListener("close", event => {
+    closed.push(event.code);
+    if (ws.readyState < 2) ws.close();
+  });
+  ws.send(JSON.stringify({ type: "auth", token: credential, namespace }));
+  await vi.waitFor(() => expect(messages.length + closed.length).toBeGreaterThan(0));
+  return { ws, messages, closed };
+}
+
+describe("HTTP byte-object and scope contracts in workerd", () => {
+  it("authorizes both token forms and keeps namespaces isolated", async () => {
+    expect((await put("same", "private")).status).toBe(200);
+    expect((await put("same", "separate", "other", otherToken)).status).toBe(200);
+    expect(await (await app.request("/v1/objects/same")).text()).toBe("private");
+    expect(await (await app.request("/v1/objects/same", {}, "other", otherToken)).text()).toBe(
+      "separate"
+    );
+    await error(await app.request("/v1/objects/same", {}, "other"), 401, "unauthorized");
+    await error(await app.request("/v1/objects/same", {}, "default", "wrong"), 401, "unauthorized");
+    await error(await app.request("/metrics", {}, "bad/name"), 401, "unauthorized");
+    await error(await app.mf.dispatchFetch("http://localhost/metrics"), 401, "unauthorized");
+  });
+  it.each(["token", "access_token", "AUTHORIZATION", "someTokenValue"])(
+    "rejects query credential %s before processing the request",
+    async name => {
+      await error(
+        await app.request(`/healthz?${name}=sensitive`),
+        400,
+        "credential_query_forbidden"
+      );
+    }
+  );
+  it.each([
+    "a%2F..%2Fb",
+    "%2Fabsolute",
+    "a%5Cb",
+    "a%2F%2Fb",
+    "a%2F.%2Fb",
+    "C%3Afile",
+    "a%00b",
+    "a%C2%80b",
+    "%FF",
+    "a".repeat(4097),
+    encodeURIComponent("字".repeat(1366)),
+  ])("rejects unsafe object path %#", async key => {
+    await error(await put(key), 400, "invalid_object_key");
+  });
+  it("preserves exact bytes and digest through GET and HEAD and accepts zero-byte objects", async () => {
+    const body = new Uint8Array([0, 255, 128, 1]);
+    const key = encodeURIComponent("资料/100% ?#.bin");
+    expect((await app.request(`/v1/objects/${key}`, { method: "PUT", body })).status).toBe(200);
+    const get = await app.request(`/v1/objects/${key}`),
+      head = await app.request(`/v1/objects/${key}`, { method: "HEAD" });
+    expect(new Uint8Array(await get.arrayBuffer())).toEqual(body);
+    expect(head.status).toBe(200);
+    expect(await head.text()).toBe("");
+    expect(head.headers.get("Content-Length")).toBe(String(body.length));
+    expect(head.headers.get("ETag")).toBe(`"${hash(body)}"`);
+    expect(get.headers.get("ETag")).toBe(head.headers.get("ETag"));
+    expect((await put("empty", "")).status).toBe(200);
+    expect(await (await app.request("/v1/objects/empty")).text()).toBe("");
+    await error(await app.request("/v1/objects/missing"), 404, "not_found");
+    expect((await app.request("/v1/objects/missing", { method: "HEAD" })).status).toBe(404);
+    await error(await app.request("/v1/objects/x", { method: "PATCH" }), 405, "method_not_allowed");
+    await error(await app.request("/unknown"), 404, "not_found");
+  });
+  it("does not append changes for identical PUTs and atomically protects immutable versions", async () => {
+    const initial = await changes();
+    for (const immutable of [true, true, false])
+      expect((await put("one", "same", "default", token, immutable)).status).toBe(200);
+    await error(await put("one", "different", "default", token, true), 412, "immutable_conflict");
+    expect((await changes(initial.cursor)).changes).toEqual([{ path: "one", type: "put" }]);
+    expect((await put("one", "replacement")).status).toBe(200);
+    expect(await (await app.request("/v1/objects/one")).text()).toBe("replacement");
+    expect((await changes(initial.cursor)).changes).toEqual([
+      { path: "one", type: "put" },
+      { path: "one", type: "put" },
+    ]);
+  });
+  it("serializes competing immutable creates with exactly one winner and no orphaned live version", async () => {
+    const initial = await changes();
+    const responses = await Promise.all(
+      Array.from({ length: 12 }, (_, n) => put("race", `value-${n}`, "default", token, true))
+    );
+    expect(responses.filter(response => response.status === 200)).toHaveLength(1);
+    expect(responses.filter(response => response.status === 412)).toHaveLength(11);
+    expect((await changes(initial.cursor)).changes).toEqual([{ path: "race", type: "put" }]);
+    await app.control({ action: "alarm" });
+    expect((await app.bucket.list()).objects).toHaveLength(1);
+    expect(await (await app.request("/v1/objects/race")).text()).toMatch(/^value-\d+$/);
+  });
+  it("retains a committed version if the metadata acknowledgement is lost", async () => {
+    await app.control({ action: "loseCommit" });
+    await error(await put("committed", "preserved"), 500, "index_unavailable");
+    await app.control({ action: "alarm" });
+    expect(await (await app.request("/v1/objects/committed")).text()).toBe("preserved");
+    expect((await put("committed", "preserved", "default", token, true)).status).toBe(200);
+  });
+  it("enforces declared and chunked byte budgets without publishing partial metadata", async () => {
+    await app.mf.dispose();
+    app = await runtime({ TAU_SYNC_MAX_OBJECT_BYTES: "32" });
+    await error(
+      await app.request("/v1/objects/declared", { method: "PUT", body: "x".repeat(33) }),
+      413,
+      "object_too_large"
+    );
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array(16));
+        controller.enqueue(new Uint8Array(17));
+        controller.close();
+      },
+    });
+    await error(
+      await app.request("/v1/objects/chunked", { method: "PUT", body, duplex: "half" }),
+      413,
+      "object_too_large"
+    );
+    expect((await changes()).changes).toEqual([]);
+    await app.control({ action: "alarm" });
+    expect((await app.bucket.list()).objects).toEqual([]);
+  });
+  it.each([false, true])(
+    "streams an object larger than 8 MiB with exact SHA-256 (chunked=%s)",
+    async chunked => {
+      const length = 9 * 1024 * 1024 + 173;
+      const bytes = Uint8Array.from({ length }, (_, n) => (n * 31) % 251);
+      let offset = 0;
+      const stream = new ReadableStream({
+        pull(controller) {
+          if (offset === length) {
+            controller.close();
+            return;
+          }
+          const next = Math.min(offset + 65_537, length);
+          controller.enqueue(bytes.subarray(offset, next));
+          offset = next;
+        },
+      });
+      const response = await app.request("/v1/objects/large", {
+        method: "PUT",
+        body: chunked ? stream : bytes,
+        duplex: "half",
+      });
+      expect(response.status).toBe(200);
+      const downloaded = await app.request("/v1/objects/large");
+      expect(downloaded.headers.get("Content-Length")).toBe(String(length));
+      expect(downloaded.headers.get("ETag")).toBe(`"${hash(bytes)}"`);
+      const result = new Uint8Array(await downloaded.arrayBuffer());
+      expect(hash(result)).toBe(hash(bytes));
+      expect(Buffer.compare(Buffer.from(result), Buffer.from(bytes))).toBe(0);
+    }
+  );
+  it("lists a literal Unicode prefix in exclusive path order and validates list inputs", async () => {
+    for (const key of [
+      "dir%2Fz",
+      "dir%2Fa",
+      "other",
+      encodeURIComponent("资料/一"),
+      "dir_%2Fliteral",
+    ])
+      expect((await put(key)).status).toBe(200);
+    const first = (await (await app.request("/v1/objects?prefix=dir/&limit=1")).json()) as {
+      files: { path: string; hash: string; size: number; lastModified: number }[];
+      next: string;
+    };
+    expect(first.files.map(file => file.path)).toEqual(["dir/a"]);
+    expect(first.files[0]).toEqual({
+      path: "dir/a",
+      hash: hash("dir%2Fa"),
+      size: 7,
+      lastModified: expect.any(Number),
+    });
+    const last = (await (
+      await app.request(`/v1/objects?prefix=dir/&after=${encodeURIComponent(first.next)}&limit=1`)
+    ).json()) as { files: { path: string }[]; next: string };
+    expect(last.files.map(file => file.path)).toEqual(["dir/z"]);
+    expect(last.next).toBe("");
+    expect(
+      (await (
+        await app.request(`/v1/objects?prefix=${encodeURIComponent("资料/")}`)
+      ).json()) as object
+    ).toMatchObject({ files: [{ path: "资料/一" }] });
+    for (const query of ["limit=0", "limit=257", "limit=1.5", "prefix=../", "after=../a"])
+      await error(await app.request(`/v1/objects?${query}`), 400, "invalid_list");
+  });
+  it("deletes a validated batch atomically and emits tombstones only for existing objects", async () => {
+    await put("a");
+    await put("b");
+    const initial = await changes();
+    for (const names of [
+      ["a", "a"],
+      ["a", "../bad"],
+      Array.from({ length: 257 }, (_, n) => String(n)),
+    ])
+      await error(
+        await app.request("/v1/objects/delete", {
+          method: "POST",
+          body: JSON.stringify({ names }),
+        }),
+        400,
+        "invalid_delete"
+      );
+    expect((await app.request("/v1/objects/a")).status).toBe(200);
+    await error(
+      await app.request("/v1/objects/delete", {
+        method: "POST",
+        body: "x".repeat(2 * 1024 * 1024 + 1),
+      }),
+      400,
+      "invalid_delete"
+    );
+    expect(
+      await (
+        await app.request("/v1/objects/delete", {
+          method: "POST",
+          body: JSON.stringify({ names: ["a", "b", "missing"] }),
+        })
+      ).json()
+    ).toEqual({ deleted: ["a", "b", "missing"] });
+    expect((await app.request("/v1/objects/a", { method: "DELETE" })).status).toBe(200);
+    expect((await changes(initial.cursor)).changes).toEqual([
+      { path: "a", type: "delete" },
+      { path: "b", type: "delete" },
+    ]);
+    await app.control({ action: "alarm" });
+    expect((await app.bucket.list()).objects).toEqual([]);
+  });
+  it("retries failed GC and protects a reader's selected version until R2 has opened it", async () => {
+    await app.control({ action: "failGarbage", enabled: true });
+    await put("read", "old");
+    const lease = await app.control<{ lease: string; blob_key: string }>({
+      action: "acquire",
+      namespace: "default",
+      key: "read",
+    });
+    await put("read", "new");
+    await app.control({ action: "alarm" });
+    expect(await (await app.bucket.get(lease.blob_key))?.text()).toBe("old");
+    await app.control({ action: "release", lease: lease.lease });
+    await app.control({ action: "alarm" });
+    expect(await app.sql("SELECT blob_key FROM gc_blobs")).toHaveLength(1);
+    await app.control({ action: "failGarbage", enabled: false });
+    await app.control({ action: "alarm" });
+    expect(await app.bucket.get(lease.blob_key)).toBeNull();
+    expect(await (await app.request("/v1/objects/read")).text()).toBe("new");
+    expect(await app.sql("SELECT blob_key FROM gc_blobs")).toEqual([]);
+  });
+  it("reclaims abandoned upload versions after their durable lease expires", async () => {
+    await app.bucket.put("blobs/default/abandoned", "partial");
+    await app.sql("INSERT INTO uploads VALUES(?,?,?)", "blobs/default/abandoned", "default", 0);
+    await app.control({ action: "alarm" });
+    expect(await app.bucket.get("blobs/default/abandoned")).toBeNull();
+  });
+});
+
+describe("incremental cursor contracts", () => {
+  it("returns the initial head then paginates by sequence even for later earlier-named keys", async () => {
+    await put("old");
+    const head = await changes();
+    expect(head.changes).toEqual([]);
+    await put("z");
+    await put("a");
+    await put("elsewhere", "data", "other", otherToken);
+    const first = await changes(head.cursor, "default", token, 1);
+    expect(first.changes).toEqual([{ path: "z", type: "put" }]);
+    expect(first.hasMore).toBe(true);
+    expect(first.cursor).not.toBe(head.cursor);
+    const last = await changes(first.cursor, "default", token, 1);
+    expect(last.changes).toEqual([{ path: "a", type: "put" }]);
+    expect(last.hasMore ?? false).toBe(false);
+    expect((await changes(last.cursor)).changes).toEqual([]);
+    await error(
+      await app.request(`/v1/changes?cursor=${head.cursor}`, {}, "other", otherToken),
+      400,
+      "invalid_cursor"
+    );
+    await error(await app.request("/v1/changes?cursor=malformed"), 400, "invalid_cursor");
+    await error(await app.request("/v1/changes?limit=257"), 400, "invalid_limit");
+  });
+  it("retains the prune watermark and resets old, future and previous-generation cursors without deleting live objects", async () => {
+    const head = await changes();
+    await put("retained");
+    await app.sql("UPDATE changes SET created=0");
+    const reset = await changes(head.cursor);
+    expect(reset).toMatchObject({ changes: [], resetRequired: true });
+    expect((await app.request("/v1/objects/retained")).status).toBe(200);
+    expect(await app.sql("SELECT pruned_through FROM floors")).toEqual([{ pruned_through: 1 }]);
+    const decoded = JSON.parse(Buffer.from(reset.cursor, "base64url").toString());
+    for (const cursor of [
+      { ...decoded, after: "999999" },
+      { ...decoded, after: "9223372036854775807" },
+      { ...decoded, generation: "previous" },
+    ])
+      expect(
+        await changes(Buffer.from(JSON.stringify(cursor)).toString("base64url"))
+      ).toMatchObject({ changes: [], resetRequired: true });
+    await put("next");
+    expect((await changes(reset.cursor)).changes).toEqual([{ path: "next", type: "put" }]);
+  });
+  it("advances 64-bit sequence cursors beyond the JavaScript integer precision boundary", async () => {
+    await put("seed");
+    await app.sql("UPDATE sqlite_sequence SET seq=9007199254740991 WHERE name='changes'");
+    let head = await changes();
+    for (const key of ["z", "a", "m"]) await put(key);
+    for (const key of ["z", "a", "m"]) {
+      const page = await changes(head.cursor, "default", token, 1);
+      expect(page.changes).toEqual([{ path: key, type: "put" }]);
+      expect(page.cursor).not.toBe(head.cursor);
+      head = page;
+    }
+    expect((await changes(head.cursor)).changes).toEqual([]);
+  });
+  it("keeps generation and sequence through an object eviction", async () => {
+    await put("before");
+    const head = await changes();
+    await app.mf.unsafeEvictDurableObject("tau-tests", "TestHub", { name: hubName });
+    await put("after");
+    expect(await changes(head.cursor)).toMatchObject({ changes: [{ path: "after", type: "put" }] });
+    expect((await app.request("/v1/objects/before")).status).toBe(200);
+  });
+});
+
+describe("hibernatable WebSocket contracts", () => {
+  it("rejects query upgrades and enforces first-frame credentials and frame type/size", async () => {
+    await error(
+      await app.mf.dispatchFetch("http://localhost/v1/ws?namespace=default", {
+        headers: { Upgrade: "websocket" },
+      }),
+      400,
+      "invalid_socket_query"
+    );
+    expect((await socket("default", "bad")).closed).toEqual([1008]);
+    const wrongNamespace = await socket("other", token);
+    expect(wrongNamespace.closed).toEqual([1008]);
+    for (const frame of [
+      "not-json",
+      JSON.stringify({ type: "auth", token, namespace: "default", padding: "界".repeat(1400) }),
+      new Uint8Array([1, 2]),
+    ]) {
+      const response = await app.mf.dispatchFetch("http://localhost/v1/ws", {
+        headers: { Upgrade: "websocket" },
+      });
+      const ws = response.webSocket!;
+      ws.accept();
+      const closed: number[] = [];
+      ws.addEventListener("close", event => {
+        closed.push(event.code);
+        ws.close();
+      });
+      ws.send(frame);
+      await vi.waitFor(() => expect(closed).toEqual([1008]));
+    }
+  });
+  it("closes an unauthenticated socket at the default five-second deadline", async () => {
+    const address = new URL("/v1/ws", await app.mf.ready);
+    address.protocol = "ws:";
+    // Bound TCP teardown after receiving the actual protocol Close frame.
+    const options: NodeWebSocket.ClientOptions & { closeTimeout: number } = { closeTimeout: 100 };
+    const ws = new NodeWebSocket(address.href, options);
+    const closed: number[] = [];
+    ws.on("close", code => closed.push(code));
+    await new Promise<void>((resolve, reject) => {
+      ws.once("open", resolve);
+      ws.once("error", reject);
+    });
+    const attachments = await app.control<{ authDeadline: number; lastActivityAt: number }[]>({
+      action: "attachments",
+    });
+    expect(attachments[0].authDeadline - attachments[0].lastActivityAt).toBe(5000);
+    await vi.waitFor(() => expect(closed).toEqual([1008]), { timeout: 7000 });
+    expect(await app.control({ action: "alarmAt" })).toBeNull();
+  });
+  it("authenticates header or frame credentials and broadcasts committed changes only within a namespace", async () => {
+    const a = await socket(),
+      b = await socket("other", otherToken),
+      header = await socket("default", "ignored", token);
+    expect(a.messages[0]).toEqual({ type: "authenticated", heartbeatMs: 15_000 });
+    expect(header.messages[0].type).toBe("authenticated");
+    await put("signal");
+    await app.request("/v1/objects/signal", { method: "DELETE" });
+    await vi.waitFor(() =>
+      expect(a.messages.filter(message => message.type === "change")).toHaveLength(2)
+    );
+    expect(b.messages).toEqual([{ type: "authenticated", heartbeatMs: 15_000 }]);
+    expect(header.messages.filter(message => message.type === "change")).toHaveLength(2);
+    const attachments = await app.control({ action: "attachments" });
+    expect(JSON.stringify(attachments)).not.toContain(token);
+  });
+  it("restores authenticated namespace subscriptions across real hibernation eviction", async () => {
+    const a = await socket();
+    await app.mf.unsafeEvictDurableObject("tau-tests", "TestHub", {
+      name: hubName,
+      webSockets: "hibernate",
+    });
+    await put("wake");
+    await vi.waitFor(() => expect(a.messages.at(-1)).toEqual({ type: "change" }));
+    a.ws.send(JSON.stringify({ type: "pong" }));
+    await app.control({ action: "alarm" });
+    await vi.waitFor(() => expect(a.messages.at(-1)).toEqual({ type: "ping" }));
+    expect(a.closed).toEqual([]);
+  });
+  it("uses alarm heartbeats, accepts pong, and closes idle peers independently", async () => {
+    const a = await socket(),
+      b = await socket("other", otherToken);
+    await app.control({ action: "alarm", advanceMs: 30_000 });
+    await vi.waitFor(() => expect(a.messages.at(-1)?.type).toBe("ping"));
+    a.ws.send(JSON.stringify({ type: "pong" }));
+    await vi.waitFor(async () => {
+      const attachments = await app.control<{ namespace: string; pending: number }[]>({
+        action: "attachments",
+      });
+      expect(attachments.find(value => value.namespace === "default")?.pending).toBe(0);
+    });
+    await app.control({ action: "alarm", advanceMs: 16_000, namespace: "other" });
+    await vi.waitFor(() => expect(b.closed).toEqual([1008]));
+    expect(a.closed).toEqual([]);
+    const metrics = (await (await app.request("/metrics")).json()) as { connections: number };
+    expect(metrics.connections).toBe(1);
+  });
+  it("disconnects an unresponsive notification receiver with bounded pending signals", async () => {
+    const slow = await socket();
+    for (let n = 0; n < 66; n++) await put("many", String(n));
+    await vi.waitFor(() => expect(slow.closed).toEqual([1013]));
+    expect(slow.messages.length).toBeLessThanOrEqual(64);
+  });
+});
+
+describe("health, capacity and redaction", () => {
+  it("reports only global numeric metrics and redacts tokens, object keys and bodies", async () => {
+    expect(await (await app.mf.dispatchFetch("http://localhost/healthz")).json()).toEqual({
+      ok: true,
+    });
+    expect((await app.mf.dispatchFetch("http://localhost/readyz")).status).toBe(200);
+    await put("business-canary-key", "business-canary-body");
+    await app.request("/v1/objects/business-canary-key");
+    await app.request("/v1/objects/business-canary-key", {}, "default", "credential-canary");
+    const metrics = (await (await app.request("/metrics")).json()) as Record<string, number>;
+    expect(metrics.uploadedBytes).toBe(Buffer.byteLength("business-canary-body"));
+    expect(metrics.downloadedBytes).toBe(Buffer.byteLength("business-canary-body"));
+    expect(metrics.errors).toBeGreaterThan(0);
+    expect(Object.values(metrics).every(value => typeof value === "number")).toBe(true);
+    const logs = (await app.control<string[]>({ action: "logs" })).join("\n");
+    expect(logs).toContain("request_rejected");
+    for (const secret of [
+      token,
+      "credential-canary",
+      "business-canary-key",
+      "business-canary-body",
+      "/v1/objects/",
+    ])
+      expect(logs).not.toContain(secret);
+  });
+  it("bounds requests and connections while leaving liveness available", async () => {
+    await app.mf.dispose();
+    app = await runtime({ TAU_SYNC_RATE_LIMIT: "2", TAU_SYNC_MAX_CONNECTIONS: "1" });
+    const a = await socket();
+    await error(
+      await app.mf.dispatchFetch("http://localhost/v1/ws", { headers: { Upgrade: "websocket" } }),
+      503,
+      "connection_limit"
+    );
+    await error(await app.request("/metrics"), 429, "rate_limited");
+    expect((await app.mf.dispatchFetch("http://localhost/healthz")).status).toBe(200);
+    a.ws.close();
+  });
+  it("validates configuration without exposing its contents", async () => {
+    expect(
+      loadConfig({ TAU_SYNC_TOKEN: token, TAU_SYNC_HEARTBEAT: "1m2s", TAU_SYNC_IDLE_TIMEOUT: "2m" })
+        .heartbeatMs
+    ).toBe(62_000);
+    for (const variables of [
+      { TAU_SYNC_TOKEN: "short" },
+      { TAU_SYNC_TOKEN: token, TAU_SYNC_NAMESPACE: "../" },
+      { TAU_SYNC_TOKEN: token, TAU_SYNC_MAX_OBJECT_BYTES: "100663297" },
+      { TAU_SYNC_TOKEN: token, TAU_SYNC_IDLE_TIMEOUT: "1s" },
+    ])
+      expect(() => loadConfig(variables)).toThrow();
+    await app.mf.dispose();
+    app = await runtime({ TAU_SYNC_TOKEN: "configuration-canary" });
+    await error(await app.request("/readyz"), 503, "not_ready");
+    expect(app.logs.join("\n")).not.toContain("configuration-canary");
+    const logs = await (await app.mf.dispatchFetch("http://localhost/__logs")).json();
+    expect(JSON.stringify(logs)).not.toContain("configuration-canary");
+    await app.mf.dispose();
+    app = await runtime({ TAU_SYNC_TOKENS: '{"configuration-canary":' });
+    await error(await app.request("/readyz"), 503, "not_ready");
+    expect(app.logs.join("\n")).not.toContain("configuration-canary");
+  });
+});
