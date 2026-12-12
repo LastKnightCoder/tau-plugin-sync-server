@@ -54,6 +54,9 @@ try {
   const zip = new AdmZip();
   for (const file of ["main.js", "manifest.json"])
     zip.addLocalFile(path.join(temporary, file), manifest.id);
+  zip.addLocalFile("docs/plugin.md", manifest.id, "README.md");
+  zip.addLocalFile("CHANGELOG.md", manifest.id);
+  zip.addLocalFile("LICENSE", manifest.id);
   const archive = path.resolve("dist", `${manifest.id}-${manifest.version}.zip`);
   zip.writeZip(archive);
   const directory = `${manifest.version}-${randomUUID()}`;

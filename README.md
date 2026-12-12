@@ -67,29 +67,11 @@ Caddy 会处理 WebSocket 升级。若使用 Nginx，需要透传 `Upgrade` 与 
 
 ## 2. 在 Tau 安装并配置插件
 
-需要 Tau 桌面端 0.77.0 或更高版本，Android 和 iOS 需要 0.12.0 或更高版本。安装构建生成的 `tau.sync-server-0.1.0.zip`，或在开发机运行本地安装辅助脚本：
-
-主仓库的普通资料库增量复制仍受独立发布门禁控制，部署本服务或安装插件不会绕过该门禁。未开放的客户端不能据此直接启用普通库实时合并；需要相应宿主能力与已允许的增量资料库登记入口。
-
-```sh
-pnpm install
-pnpm build
-pnpm install:local
-```
-
-在 Tau 插件管理中刷新列表并启用「实时同步服务」，在现有同步设置表单填写：
-
-- 服务器地址：例如 `https://sync.example.com/`。
-- 访问令牌：服务端 `.env` 中对应的令牌。
-- 空间：填写已授权的空间，留空为 `default`。
-
-其他设备填写同一服务地址与已授权空间，通过 Tau 的资料库配对流程加入同一库。仅填相同存储配置不会将两个不同来源的库强行合并。自动同步总开关关闭时不建立实时连接，仍可以手动立即同步；分钟档位控制定时兜底，实时信号与本机写入不等待该周期。
-
-本地安装脚本遇到已存在的插件目录会拒绝覆盖，请先在 Tau 停用并备份旧目录。安装包仅包含插件 `main.js` 与 `manifest.json`，不包含 Go 代码、二进制、令牌或 `.env`；服务端由用户独立部署。
-
-从源码构建插件时，先执行 `pnpm install --frozen-lockfile` 安装公开的插件 SDK 0.78.0。已有构建 ZIP 的安装不需要 Node；服务端运行始终独立于 SDK 与 Node。
+在插件中心安装「实时同步服务」，再按[插件使用说明](docs/plugin.md)配置各台设备。插件包包含客户端插件、使用说明、更新日志和许可文件。服务端需要单独部署。
 
 ## 开发与协议
+
+在开发版 Tau 中测试插件时，运行 `pnpm install --frozen-lockfile`、`pnpm build` 和 `pnpm install:local`。安装脚本会拒绝覆盖已有插件目录，请先停用并备份旧目录。
 
 协议、错误码和游标恢复见 [protocol-v1.md](docs/protocol-v1.md)。四个可替换端口为 `BlobStore`、`MetadataIndex`、`Notifier`、`Authenticator`；默认分别使用本地原子文件、纯 Go SQLite WAL、进程内有界通知和静态令牌。扩展 Redis/NATS 或外部对象存储时仍须保留先耐久保存再通知、范围鉴权和重连补拉契约，不把业务规则移入服务端。
 
