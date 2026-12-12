@@ -9,8 +9,8 @@ importers:
   .:
     dependencies:
       '@tau/plugins':
-        specifier: npm:@xiongtao.xt/tau-plugins@0.77.0
-        version: '@xiongtao.xt/tau-plugins@0.77.0(@aws-sdk/credential-provider-node@3.972.101)(@smithy/signature-v4@5.7.6)(react-dom@19.2.0(react@19.2.0))(react@19.2.0)(slate-dom@0.147.3(slate@0.126.2))(ws@8.23.1)'
+        specifier: npm:@xiongtao.xt/tau-plugins@0.78.0
+        version: '@xiongtao.xt/tau-plugins@0.78.0(@aws-sdk/credential-provider-node@3.972.101)(@smithy/signature-v4@5.7.6)(react-dom@19.2.0(react@19.2.0))(react@19.2.0)(slate-dom@0.147.3(slate@0.126.2))(ws@8.23.1)'
       react:
         specifier: 19.2.0
         version: 19.2.0
@@ -887,8 +887,8 @@ packages:
   '@vitest/utils@3.2.7':
     resolution: {integrity: sha512-x6BDOd7dyo3PFLY3I9/HJ25X/6OurhGXk2/B9gOZNPF7XDVjeBK4k01lQE5uvDpbuheErh91qYuE1E2OEjK3Rw==}
 
-  '@xiongtao.xt/tau-plugins@0.77.0':
-    resolution: {integrity: sha512-pcNwwPav4h1pfSOgmp2cg5mGqtytQ4SArcCRyQyJ5vRWx3Zv14ZkJFSCmf7hEhI4P27RvgBlcqnr/zBTMusE2Q==}
+  '@xiongtao.xt/tau-plugins@0.78.0':
+    resolution: {integrity: sha512-bjY6tHQqEFfm8LaunxXKvPMPoxp2EKgUkHvk106ISlSsFBJQHymWsn7igUYzhIbD0Sk/S5/U0qzQd7ne6eMGRg==}
     peerDependencies:
       react: 19.2.0
       react-dom: 19.2.0
@@ -1553,7 +1553,7 @@ snapshots:
       '@aws-sdk/types': 3.975.2
       '@smithy/core': 3.42.0
       '@smithy/fetch-http-handler': 5.8.1
-      '@smithy/node-http-handler': 4.12.1
+      '@smithy/node-http-handler': 4.14.2
       '@smithy/types': 4.21.0
       tslib: 2.9.1
 
@@ -2269,7 +2269,7 @@ snapshots:
       loupe: 3.2.1
       tinyrainbow: 2.0.0
 
-  '@xiongtao.xt/tau-plugins@0.77.0(@aws-sdk/credential-provider-node@3.972.101)(@smithy/signature-v4@5.7.6)(react-dom@19.2.0(react@19.2.0))(react@19.2.0)(slate-dom@0.147.3(slate@0.126.2))(ws@8.23.1)':
+  '@xiongtao.xt/tau-plugins@0.78.0(@aws-sdk/credential-provider-node@3.972.101)(@smithy/signature-v4@5.7.6)(react-dom@19.2.0(react@19.2.0))(react@19.2.0)(slate-dom@0.147.3(slate@0.126.2))(ws@8.23.1)':
     dependencies:
       '@earendil-works/pi-coding-agent': 1.5.2(@aws-sdk/credential-provider-node@3.972.101)(@smithy/signature-v4@5.7.6)(ws@8.23.1)
       '@types/mdast': 4.0.4

@@ -15,7 +15,7 @@
     "build:server": "cd server && CGO_ENABLED=0 go build -o bin/tau-sync-server ./cmd/tau-sync-server"
   },
   "dependencies": {
-    "@tau/plugins": "npm:@xiongtao.xt/tau-plugins@0.77.0",
+    "@tau/plugins": "npm:@xiongtao.xt/tau-plugins@0.78.0",
     "react": "19.2.0",
     "react-dom": "19.2.0"
   },

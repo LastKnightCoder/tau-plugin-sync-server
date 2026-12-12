@@ -17,8 +17,8 @@
   },
   "version": "0.1.0",
   "targets": {
-    "desktop": { "minAppVersion": "0.75.2" },
-    "android": { "minAppVersion": "0.10.1" },
-    "ios": { "minAppVersion": "0.10.1" }
+    "desktop": { "minAppVersion": "0.77.0" },
+    "android": { "minAppVersion": "0.12.0" },
+    "ios": { "minAppVersion": "0.12.0" }
   }
 }
