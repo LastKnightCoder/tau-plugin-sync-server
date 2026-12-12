@@ -82,7 +82,6 @@ export function loadConfig(env: Variables): Config {
     }
   }
   if (env.TAU_SYNC_TOKEN) tokens.set(env.TAU_SYNC_TOKEN, [env.TAU_SYNC_NAMESPACE || "default"]);
-  if (!tokens.size) throw new Error("access_token_required");
   for (const [token, names] of tokens)
     if (
       new TextEncoder().encode(token).length < 32 ||

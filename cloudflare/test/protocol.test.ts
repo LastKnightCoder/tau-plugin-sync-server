@@ -525,6 +525,15 @@ describe("health, capacity and redaction", () => {
     expect((await app.mf.dispatchFetch("http://localhost/healthz")).status).toBe(200);
     a.ws.close();
   });
+  it("keeps storage ready and rejects access after every credential is removed", async () => {
+    await app.mf.dispose();
+    app = await runtime({ TAU_SYNC_TOKEN: "", TAU_SYNC_TOKENS: "" });
+    expect((await app.request("/healthz")).status).toBe(200);
+    expect((await app.request("/readyz")).status).toBe(200);
+    await error(await app.request("/v1/objects"), 401, "unauthorized");
+    const denied = await socket();
+    expect(denied.closed).toEqual([1008]);
+  });
   it("validates configuration without exposing its contents", async () => {
     expect(
       loadConfig({ TAU_SYNC_TOKEN: token, TAU_SYNC_HEARTBEAT: "1m2s", TAU_SYNC_IDLE_TIMEOUT: "2m" })
