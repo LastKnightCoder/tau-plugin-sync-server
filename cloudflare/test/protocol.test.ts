@@ -125,6 +125,68 @@ describe("HTTP byte-object and scope contracts in workerd", () => {
     await error(await app.request("/v1/objects/x", { method: "PATCH" }), 405, "method_not_allowed");
     await error(await app.request("/unknown"), 404, "not_found");
   });
+  it("rejects empty, malformed and repeated HEAD challenges before looking up the object", async () => {
+    await put("proof");
+    const nonce = "a".repeat(64);
+    for (const key of ["proof", "missing"]) {
+      for (const challenge of ["", "short", `${nonce}, ${nonce}`]) {
+        const response = await app.request(`/v1/objects/${key}`, {
+          method: "HEAD",
+          headers: { "X-Tau-Challenge": challenge },
+        });
+        expect(response.status).toBe(400);
+        expect(response.headers.has("X-Tau-Proof")).toBe(false);
+      }
+    }
+  });
+  it("challenges read the R2 bytes even when the index and length are unchanged", async () => {
+    await put("proof", "good");
+    const key = (await app.bucket.list()).objects[0].key;
+    const nonce = "a".repeat(64);
+    for (const body of ["good", "evil"]) {
+      await app.bucket.put(key, body);
+      const response = await app.request("/v1/objects/proof", {
+        method: "HEAD",
+        headers: { "X-Tau-Challenge": nonce },
+      });
+      expect(response.headers.get("ETag")).toBe(`"${hash("good")}"`);
+      expect(response.headers.get("X-Tau-Proof")).toBe(
+        hash(`tau-object-v1\n${nonce}\nproof\n${body}`)
+      );
+      expect(await response.text()).toBe("");
+      const batch = await app.request("/v1/proofs", {
+        method: "POST",
+        body: JSON.stringify({
+          challenges: [
+            { name: "missing", nonce: "b".repeat(64) },
+            { name: "proof", nonce },
+          ],
+        }),
+      });
+      expect(await batch.json()).toEqual({
+        proofs: [
+          { name: "missing", proof: null },
+          { name: "proof", proof: response.headers.get("X-Tau-Proof") },
+        ],
+      });
+    }
+  });
+  it("rejects duplicate challenges and reads beyond the aggregate byte budget", async () => {
+    const challenge = { name: "big", nonce: "a".repeat(64) };
+    const request = (challenges: unknown[]) =>
+      app.request("/v1/proofs", { method: "POST", body: JSON.stringify({ challenges }) });
+    expect((await request([challenge, challenge])).status).toBe(400);
+    await put("tail", "x");
+    expect(
+      (
+        await app.request("/v1/objects/big", {
+          method: "PUT",
+          body: new Uint8Array(8 * 1024 * 1024),
+        })
+      ).status
+    ).toBe(200);
+    expect((await request([{ name: "tail", nonce: "b".repeat(64) }, challenge])).status).toBe(413);
+  });
   it("does not append changes for identical PUTs and atomically protects immutable versions", async () => {
     const initial = await changes();
     for (const immutable of [true, true, false])

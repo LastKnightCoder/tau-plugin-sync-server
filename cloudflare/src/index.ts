@@ -1,9 +1,61 @@
+import { createHash } from "node:crypto";
 import { Authenticator, bearer, credentialQuery } from "./auth";
 import { loadConfig, type Env } from "./config";
 import { objectKey, validKey, validPrefix } from "./keys";
 import { failure, hubName, json, log, pageLimit, ProtocolError, record } from "./protocol";
-import { deletePayload, upload } from "./uploads";
+import { controlPayload, upload } from "./uploads";
 export { SyncHub } from "./hub";
+
+async function objectProof(
+  result: R2ObjectBody,
+  key: string,
+  nonce: string,
+  expected: number,
+  signal: AbortSignal
+) {
+  if (result.size !== expected) throw new Error("object_unavailable");
+  const hash = createHash("sha256").update(`tau-object-v1\n${nonce}\n${key}\n`);
+  let size = 0;
+  await result.body.pipeTo(
+    new WritableStream<Uint8Array>({
+      write(chunk) {
+        size += chunk.byteLength;
+        if (size > expected) throw new Error("object_unavailable");
+        hash.update(chunk);
+      },
+    }),
+    { signal }
+  );
+  if (size !== expected) throw new Error("object_unavailable");
+  return hash.digest("hex");
+}
+
+function challenges(payload: unknown) {
+  if (
+    !record(payload) ||
+    !Array.isArray(payload.challenges) ||
+    !payload.challenges.length ||
+    payload.challenges.length > 16
+  )
+    throw new ProtocolError(400, "invalid_challenge");
+  const names = new Set<string>(),
+    nonces = new Set<string>();
+  return payload.challenges.map(item => {
+    if (
+      !record(item) ||
+      typeof item.name !== "string" ||
+      !validKey(item.name) ||
+      typeof item.nonce !== "string" ||
+      !/^[a-f0-9]{64}$/.test(item.nonce) ||
+      names.has(item.name) ||
+      nonces.has(item.nonce)
+    )
+      throw new ProtocolError(400, "invalid_challenge");
+    names.add(item.name);
+    nonces.add(item.nonce);
+    return { name: item.name, nonce: item.nonce };
+  });
+}
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
@@ -78,8 +130,36 @@ export default {
         if ("error" in result) throw new ProtocolError(400, result.error);
         return json(result);
       }
+      if (path === "/v1/proofs" && request.method === "POST") {
+        const batch = challenges(await controlPayload(request, "invalid_challenge", 128 * 1024));
+        let remaining = 8 * 1024 * 1024;
+        const proofs = [];
+        for (const { name, nonce } of batch) {
+          request.signal.throwIfAborted();
+          const object = await hub.acquire(namespace, name);
+          let proof: string | null = null;
+          if (object) {
+            try {
+              if (object.size > remaining) throw new ProtocolError(413, "proof_budget_exceeded");
+              remaining -= object.size;
+              const result = await env.BLOBS.get(object.blob_key);
+              if (result)
+                proof = await objectProof(result, name, nonce, object.size, request.signal);
+            } catch (error) {
+              if (error instanceof ProtocolError) throw error;
+              request.signal.throwIfAborted();
+            } finally {
+              ctx.waitUntil(
+                hub.release(object.lease).catch(() => log("read_cleanup", "index_unavailable", 500))
+              );
+            }
+          }
+          proofs.push({ name, proof });
+        }
+        return json({ proofs });
+      }
       if (path === "/v1/objects/delete" && request.method === "POST") {
-        const payload = await deletePayload(request);
+        const payload = await controlPayload(request, "invalid_delete", 2 * 1024 * 1024);
         if (
           !record(payload) ||
           !Array.isArray(payload.names) ||
@@ -98,16 +178,23 @@ export default {
       switch (request.method) {
         case "GET":
         case "HEAD": {
+          const nonce = request.method === "HEAD" ? request.headers.get("X-Tau-Challenge") : null;
+          if (nonce !== null && !/^[a-f0-9]{64}$/.test(nonce))
+            throw new ProtocolError(400, "invalid_challenge");
           const object = await hub.acquire(namespace, key);
           if (!object) throw new ProtocolError(404, "not_found");
           let stored: R2Object | null;
           let body: ReadableStream | null = null;
+          let proof: string | undefined;
           try {
-            if (request.method === "HEAD") stored = await env.BLOBS.head(object.blob_key);
+            if (request.method === "HEAD" && !nonce) stored = await env.BLOBS.head(object.blob_key);
             else {
               const result = await env.BLOBS.get(object.blob_key);
               stored = result;
               body = result?.body ?? null;
+              if (nonce && result) {
+                proof = await objectProof(result, key, nonce, object.size, request.signal);
+              }
             }
           } catch {
             throw new ProtocolError(503, "object_unavailable");
@@ -122,6 +209,7 @@ export default {
             "Content-Type": "application/octet-stream",
             "Content-Length": String(object.size),
             ETag: `"${object.hash}"`,
+            ...(proof && { "X-Tau-Proof": proof }),
             "Cache-Control": "no-store",
           };
           if (request.method === "HEAD") return new Response(null, { headers });

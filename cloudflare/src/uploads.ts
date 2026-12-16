@@ -104,9 +104,13 @@ export async function upload(request: Request, bucket: R2Bucket, blobKey: string
   return { size, hash: hash.digest("hex") };
 }
 
-export async function deletePayload(request: Request): Promise<unknown> {
+export async function controlPayload(
+  request: Request,
+  code: string,
+  limit: number
+): Promise<unknown> {
   const reader = request.body?.getReader();
-  if (!reader) throw new ProtocolError(400, "invalid_delete");
+  if (!reader) throw new ProtocolError(400, code);
   const chunks: Uint8Array[] = [];
   let size = 0;
   try {
@@ -114,7 +118,7 @@ export async function deletePayload(request: Request): Promise<unknown> {
       const { value, done } = await reader.read();
       if (done) break;
       size += value.byteLength;
-      if (size > 2 * 1024 * 1024) throw new Error();
+      if (size > limit) throw new Error();
       chunks.push(value);
     }
     const bytes = new Uint8Array(size);
@@ -126,7 +130,7 @@ export async function deletePayload(request: Request): Promise<unknown> {
     return JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes));
   } catch {
     await reader.cancel().catch(() => undefined);
-    throw new ProtocolError(400, "invalid_delete");
+    throw new ProtocolError(400, code);
   } finally {
     reader.releaseLock();
   }

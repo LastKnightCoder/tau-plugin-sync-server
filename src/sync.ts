@@ -137,6 +137,64 @@ export class SyncServerProvider implements SyncProvider {
     if (!response.ok) throw new Error(`SYNC_HTTP_${response.status}`);
     return true;
   }
+  private supportsChallenge = true;
+  private supportsBatch = true;
+  async proveObjects(
+    challenges: readonly { name: string; nonce: string }[]
+  ): Promise<readonly (string | null)[] | null> {
+    if (!this.supportsBatch) return null;
+    if (!challenges.length || challenges.length > 16) throw new Error("SYNC_CHALLENGE_INVALID");
+    const names = new Set<string>(),
+      nonces = new Set<string>();
+    for (const { name, nonce } of challenges) {
+      key(name);
+      if (names.has(name) || nonces.has(nonce) || !/^[a-f0-9]{64}$/.test(nonce))
+        throw new Error("SYNC_CHALLENGE_INVALID");
+      names.add(name);
+      nonces.add(nonce);
+    }
+    const response = await this.request("v1/proofs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ challenges }),
+    });
+    if (response.status !== 200) {
+      await response.body?.cancel().catch(() => undefined);
+      if ([404, 405, 501].includes(response.status)) this.supportsBatch = false;
+      return null;
+    }
+    const value = await this.json<{ proofs?: unknown }>(response);
+    if (!Array.isArray(value?.proofs) || value.proofs.length > names.size) return null;
+    const results = new Map<string, string | null>();
+    for (const entry of value.proofs) {
+      if (
+        !entry ||
+        !names.has(entry.name) ||
+        results.has(entry.name) ||
+        !(
+          entry.proof === null ||
+          (typeof entry.proof === "string" && /^[a-f0-9]{64}$/.test(entry.proof))
+        )
+      )
+        return null;
+      results.set(entry.name, entry.proof);
+    }
+    return challenges.map(({ name }) => results.get(name) ?? null);
+  }
+  async proveObject(name: string, nonce: string): Promise<string | null> {
+    if (!this.supportsChallenge) return null;
+    if (!/^[a-f0-9]{64}$/.test(nonce)) throw new Error("SYNC_CHALLENGE_INVALID");
+    const response = await this.request(`v1/objects/${key(name)}`, {
+      method: "HEAD",
+      headers: { "X-Tau-Challenge": nonce },
+    });
+    await response.body?.cancel().catch(() => undefined);
+    if (response.status !== 200) return null;
+    const proof = response.headers.get("X-Tau-Proof");
+    // Earlier servers implement ordinary HEAD and return only the upload ETag.
+    if (!proof) this.supportsChallenge = false;
+    return proof && /^[a-f0-9]{64}$/.test(proof) ? proof : null;
+  }
   async listFiles(prefix = "") {
     if (prefix) key(prefix.replace(/\/$/, ""));
     const files: {

@@ -14,7 +14,8 @@ HTTP 请求携带 `Authorization: Bearer <token>` 和 `X-Tau-Namespace: <namespa
 | --- | --- | --- |
 | `PUT /v1/objects/<key>` | 原始字节；可选 `If-None-Match: *` | `200 {"ok":true}` |
 | `GET /v1/objects/<key>` | 无 | 原始字节、Content-Length、摘要 ETag |
-| `HEAD /v1/objects/<key>` | 无 | 相同长度与 ETag，无正文 |
+| `HEAD /v1/objects/<key>` | 可选 `X-Tau-Challenge` | 相同长度与 ETag，无正文。提供挑战时另返回 `X-Tau-Proof` |
+| `POST /v1/proofs` | `{"challenges":[{"name":"key","nonce":"…"}]}` | `{"proofs":[{"name":"key","proof":"…"}]}` |
 | `DELETE /v1/objects/<key>` | 无 | `200 {"ok":true}`，不存在也成功 |
 | `GET /v1/objects?prefix=...&after=...&limit=...` | 可选前缀、排他路径游标、1～256 条限制 | `{"files":[{"path":"...","size":1,"hash":"...","lastModified":0}],"next":"..."}` |
 | `POST /v1/objects/delete` | `{"names":["key"]}`，最多 256 个不重复 key | `{"deleted":["key"]}` |
@@ -22,6 +23,10 @@ HTTP 请求携带 `Authorization: Bearer <token>` 和 `X-Tau-Namespace: <namespa
 | `GET /healthz` | 不要求鉴权 | `200 {"ok":true}` |
 | `GET /readyz` | 不要求鉴权 | 索引／字节存储就绪为 200，停止或异常为 503 |
 | `GET /metrics` | 需要鉴权 | 全局连接数、请求／错误数、上传／下载字节数，无空间和业务内容 |
+
+客户端每次挑战生成独立的 32 字节随机数，按小写十六进制发送。服务端在本次请求的授权空间读取实际完整对象，返回 `SHA-256(UTF8("tau-object-v1\n" + nonce + "\n" + key + "\n") || 原始字节)` 的小写十六进制形式。`key` 为 URL 解码后的相对路径，`||` 表示字节拼接。挑战响应禁止缓存。HEAD 省略挑战头时按普通请求处理，空值、重复或格式错误的挑战在查询对象前返回 400，存储读取失败或长度不符返回 503。客户端只在本轮响应与独立计算的结果一致时使用本地副本，缺少证明或结果不一致时仍需 GET。普通 HEAD 和旧服务返回的 ETag 仅代表写入时的摘要。
+
+批量挑战使用同一授权空间，JSON 请求体最多 128 KiB，每批 1 到 16 项，原始对象名和随机数各自不能重复。服务端按实际存储的对象长度限制合计 8 MiB，超出返回 413，格式不合法返回 400。每项从实际字节独立计算与单页 HEAD 相同的摘要。缺失或不可完整读取的对象返回对应的 `proof: null`。响应禁止缓存。客户端按对象名对账，缺项、单项为空或摘要不符时重新 GET 对应原件。重复、越界或无法解析的回执使整批无效。旧服务没有批量端点或批次无效时客户端使用新的随机数逐项挑战，无法取得有效证明时完整下载。
 
 不可变创建已存在相同字节时幂等成功，存在不同字节时返回 412；普通 PUT 可以覆盖。相同字节重复 PUT 不制造新变更。一个 PUT 的对象元数据与变更日志同事务提交；批量 DELETE 的元数据、删除墓碑与序号同事务提交。字节先写临时文件、fsync、原子 rename 并 fsync 目录，再使元数据可见。索引提交后才广播；广播失败不影响可补拉性。删除后的旧物理版本通过耐久垃圾清单回收，失败会重试；未确认索引结果时不擅自删除可能已引用的新字节。
 

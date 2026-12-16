@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { spawn, execFile } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
 import { promisify } from "node:util";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -82,6 +83,54 @@ afterAll(async () => {
 });
 const provider = (namespace = "default") =>
   createSyncServerProvider({ url, token, namespace }, fetch, network);
+
+it("本轮证明绑定挑战、对象名和完整字节，旧服务的 ETag 不充当证明", async () => {
+  const client = provider();
+  const name = "proof/资料.bin";
+  const bytes = randomBytes(100_000);
+  await client.uploadFile(name, bytes);
+  for (const nonce of [randomBytes(32).toString("hex"), randomBytes(32).toString("hex")]) {
+    const expected = createHash("sha256")
+      .update(`tau-object-v1\n${nonce}\n${name}\n`)
+      .update(bytes)
+      .digest("hex");
+    expect(await client.proveObject(name, nonce)).toBe(expected);
+    const batch = [
+      { name: "proof/missing", nonce: randomBytes(32).toString("hex") },
+      { name, nonce },
+    ];
+    expect(await client.proveObjects(batch)).toEqual([null, expected]);
+    const legacy = createSyncServerProvider(
+      { url, token },
+      async () => new Response(null, { headers: { ETag: expected } }),
+      network
+    );
+    expect(await legacy.proveObject(name, nonce)).toBeNull();
+  }
+});
+
+it("旧服务不支持批量时仍可单页挑战，重复或跨请求回执整批失效", async () => {
+  const challenges = ["a", "b"].map(name => ({ name, nonce: randomBytes(32).toString("hex") }));
+  const proof = randomBytes(32).toString("hex");
+  const replies = [
+    new Response(null, { status: 404 }),
+    new Response(null, { headers: { "X-Tau-Proof": proof } }),
+  ];
+  const old = createSyncServerProvider({ url, token }, async () => replies.shift()!, network);
+  expect(await old.proveObjects(challenges)).toBeNull();
+  expect(await old.proveObject("a", challenges[0].nonce)).toBe(proof);
+  for (const names of [
+    ["a", "a"],
+    ["a", "foreign"],
+  ]) {
+    const bad = createSyncServerProvider(
+      { url, token },
+      async () => Response.json({ proofs: names.map(name => ({ name, proof })) }),
+      network
+    );
+    expect(await bad.proveObjects(challenges)).toBeNull();
+  }
+});
 
 it("真实服务保持二进制与不可变创建语义，分页完整并批量删除明确对象", async () => {
   const client = provider();

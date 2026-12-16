@@ -3,6 +3,8 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -83,6 +85,98 @@ func (f *fixture) request(t *testing.T, method, path, token, namespace string, b
 	t.Cleanup(func() { response.Body.Close() })
 	return response
 }
+func TestInvalidHeadChallengePrecedesObjectLookup(t *testing.T) {
+	f := setup(t)
+	nonce := strings.Repeat("a", 64)
+	f.request(t, "PUT", "/v1/objects/proof", "private-token-canary", "a", []byte("good"))
+	for _, key := range []string{"proof", "missing"} {
+		for _, values := range [][]string{{""}, {"short"}, {nonce, nonce}} {
+			req, err := http.NewRequest("HEAD", f.server.URL+"/v1/objects/"+key, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Authorization", "Bearer private-token-canary")
+			req.Header.Set("X-Tau-Namespace", "a")
+			for _, value := range values {
+				req.Header.Add("X-Tau-Challenge", value)
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != 400 || resp.Header.Get("X-Tau-Proof") != "" {
+				t.Fatalf("HEAD %s with %q: %d", key, values, resp.StatusCode)
+			}
+		}
+	}
+}
+
+func TestChallengeChecksStoredBytes(t *testing.T) {
+	f := setup(t)
+	path := "/v1/objects/proof"
+	f.request(t, "PUT", path, "private-token-canary", "a", []byte("good"))
+	object, err := f.api.Index.Get(t.Context(), "a", "proof")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.api.Blobs.Write(t.Context(), object.Blob, strings.NewReader("evil")); err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest("HEAD", f.server.URL+path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonce := strings.Repeat("a", 64)
+	req.Header.Set("Authorization", "Bearer private-token-canary")
+	req.Header.Set("X-Tau-Namespace", "a")
+	req.Header.Set("X-Tau-Challenge", nonce)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	want := sha256.Sum256([]byte("tau-object-v1\n" + nonce + "\nproof\nevil"))
+	if resp.StatusCode != 200 || resp.Header.Get("ETag") != `"`+object.Hash+`"` || resp.Header.Get("X-Tau-Proof") != hex.EncodeToString(want[:]) {
+		t.Fatal("challenge did not read current object bytes")
+	}
+	payload, _ := json.Marshal(map[string]any{"challenges": []challenge{{"proof", nonce}, {"missing", strings.Repeat("b", 64)}}})
+	batch := f.request(t, "POST", "/v1/proofs", "private-token-canary", "a", payload)
+	var result struct {
+		Proofs []struct {
+			Name  string
+			Proof *string
+		}
+	}
+	if err := json.NewDecoder(batch.Body).Decode(&result); err != nil || len(result.Proofs) != 2 || result.Proofs[0].Proof == nil || *result.Proofs[0].Proof != hex.EncodeToString(want[:]) || result.Proofs[1].Proof != nil {
+		t.Fatal("batch did not verify each object independently")
+	}
+}
+
+func TestBatchProofLimits(t *testing.T) {
+	f := setup(t)
+	request := func(batch []challenge) int {
+		body, _ := json.Marshal(map[string]any{"challenges": batch})
+		return f.request(t, "POST", "/v1/proofs", "private-token-canary", "a", body).StatusCode
+	}
+	var batch []challenge
+	for i := 0; i < 17; i++ {
+		name := string(rune('a' + i))
+		batch = append(batch, challenge{name, strings.Repeat("0", 62) + hex.EncodeToString([]byte{byte(i)})})
+	}
+	if request(batch) != 400 || request([]challenge{batch[0], batch[0]}) != 400 || request(batch[:16]) != 200 {
+		t.Fatal("invalid batch admission")
+	}
+	for _, item := range batch[:9] {
+		if f.request(t, "PUT", "/v1/objects/"+item.Name, "private-token-canary", "a", make([]byte, 1024*1024)).StatusCode != 200 {
+			t.Fatal("fixture upload failed")
+		}
+	}
+	if request(batch[:8]) != 200 || request(batch[:9]) != 413 {
+		t.Fatal("aggregate byte limit not enforced")
+	}
+}
+
 func readFrame(t *testing.T, connection *websocket.Conn) map[string]any {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

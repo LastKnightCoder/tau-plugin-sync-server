@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -132,6 +133,8 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.URL.Path == "/v1/objects" && r.Method == http.MethodGet:
 		a.list(w, r, namespace)
+	case r.URL.Path == "/v1/proofs" && r.Method == http.MethodPost:
+		a.batchProofs(w, r, namespace)
 	case r.URL.Path == "/v1/objects/delete" && r.Method == http.MethodPost:
 		a.batchDelete(w, r, namespace)
 	case r.URL.Path == "/v1/changes" && r.Method == http.MethodGet:
@@ -185,6 +188,88 @@ func (a *API) changes(w http.ResponseWriter, r *http.Request, namespace string) 
 	}
 	writeJSON(w, 200, batch)
 }
+func validNonce(nonce string) bool {
+	if len(nonce) != 64 || strings.ToLower(nonce) != nonce {
+		return false
+	}
+	_, err := hex.DecodeString(nonce)
+	return err == nil
+}
+
+// The index records the upload hash, not the bytes currently readable from storage.
+func objectProof(reader io.Reader, key, nonce string, expected int64) (string, bool) {
+	hash := sha256.New()
+	io.WriteString(hash, "tau-object-v1\n"+nonce+"\n"+key+"\n")
+	size, err := io.Copy(hash, io.LimitReader(reader, expected+1))
+	if err != nil || size != expected {
+		return "", false
+	}
+	return hex.EncodeToString(hash.Sum(nil)), true
+}
+
+type challenge struct {
+	Name  string `json:"name"`
+	Nonce string `json:"nonce"`
+}
+
+func (a *API) batchProofs(w http.ResponseWriter, r *http.Request, namespace string) {
+	var payload struct {
+		Challenges []challenge `json:"challenges"`
+	}
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 128*1024))
+	if decoder.Decode(&payload) != nil || decoder.Decode(new(any)) != io.EOF || len(payload.Challenges) < 1 || len(payload.Challenges) > 16 {
+		a.fail(w, 400, "invalid_challenge")
+		return
+	}
+	names, nonces := map[string]bool{}, map[string]bool{}
+	for _, item := range payload.Challenges {
+		if store.ValidateKey(item.Name) != nil || !validNonce(item.Nonce) || names[item.Name] || nonces[item.Nonce] {
+			a.fail(w, 400, "invalid_challenge")
+			return
+		}
+		names[item.Name], nonces[item.Nonce] = true, true
+	}
+	type result struct {
+		Name  string  `json:"name"`
+		Proof *string `json:"proof"`
+	}
+	proofs := make([]result, len(payload.Challenges))
+	remaining := int64(8 * 1024 * 1024)
+	for i, item := range payload.Challenges {
+		if r.Context().Err() != nil {
+			return
+		}
+		proofs[i].Name = item.Name
+		a.objects.RLock()
+		object, err := a.Index.Get(r.Context(), namespace, item.Name)
+		if err != nil {
+			a.objects.RUnlock()
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			a.fail(w, 500, "index_unavailable")
+			return
+		}
+		if object.Size < 0 || object.Size > remaining {
+			a.objects.RUnlock()
+			a.fail(w, 413, "proof_budget_exceeded")
+			return
+		}
+		remaining -= object.Size
+		reader, err := a.Blobs.Open(r.Context(), object.Blob)
+		a.objects.RUnlock()
+		if err != nil {
+			continue
+		}
+		proof, ok := objectProof(reader, item.Name, item.Nonce, object.Size)
+		reader.Close()
+		if ok {
+			proofs[i].Proof = &proof
+		}
+	}
+	writeJSON(w, 200, map[string]any{"proofs": proofs})
+}
+
 func (a *API) object(w http.ResponseWriter, r *http.Request, namespace, key string) {
 	if store.ValidateKey(key) != nil {
 		a.fail(w, 400, "invalid_object_key")
@@ -192,6 +277,14 @@ func (a *API) object(w http.ResponseWriter, r *http.Request, namespace, key stri
 	}
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
+		var nonce string
+		if values := r.Header.Values("X-Tau-Challenge"); r.Method == http.MethodHead && len(values) > 0 {
+			if len(values) != 1 || !validNonce(values[0]) {
+				a.fail(w, 400, "invalid_challenge")
+				return
+			}
+			nonce = values[0]
+		}
 		a.objects.RLock()
 		object, err := a.Index.Get(r.Context(), namespace, key)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -211,6 +304,15 @@ func (a *API) object(w http.ResponseWriter, r *http.Request, namespace, key stri
 			return
 		}
 		defer reader.Close()
+		if nonce != "" {
+			proof, ok := objectProof(reader, key, nonce, object.Size)
+			if !ok {
+				a.fail(w, 503, "object_unavailable")
+				return
+			}
+			w.Header().Set("X-Tau-Proof", proof)
+			w.Header().Set("Cache-Control", "no-store")
+		}
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("Content-Length", strconv.FormatInt(object.Size, 10))
 		w.Header().Set("ETag", `"`+object.Hash+`"`)
