@@ -293,7 +293,7 @@ export class SyncServerProvider implements SyncProvider {
     }
     return batch;
   }
-  watch(callbacks: SyncWatchCallbacks): SyncWatchHandle {
+  watch(callbacks: SyncWatchCallbacks & { isCurrent?(): boolean; websocket?: PluginWebSocket }): SyncWatchHandle {
     let stopped = false,
       attempt = 0,
       controller: AbortController | undefined;
@@ -305,8 +305,9 @@ export class SyncServerProvider implements SyncProvider {
       if (!stopped) callbacks.onState(value);
     };
     const connect = () => {
-      if (stopped || callbacks.signal.aborted) return;
+      if (stopped || callbacks.signal.aborted || callbacks.isCurrent?.() === false) return;
       state("reconnecting");
+      if (stopped || callbacks.signal.aborted || callbacks.isCurrent?.() === false) return;
       controller = new AbortController();
       const scope = controller;
       const failed = () => {
@@ -324,7 +325,7 @@ export class SyncServerProvider implements SyncProvider {
       try {
         const url = this.url("v1/ws");
         url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-        const current = this.websocket.connect(url.href, [], { signal: scope.signal });
+        const current = (callbacks.websocket ?? this.websocket).connect(url.href, [], { signal: scope.signal });
         const released = new Promise<void>(resolve =>
           current.addEventListener("close", () => resolve(), { once: true })
         );
@@ -338,7 +339,7 @@ export class SyncServerProvider implements SyncProvider {
         };
         arm(10_000);
         current.addEventListener("open", () => {
-          if (stopped || scope !== controller) return;
+          if (stopped || scope !== controller || callbacks.isCurrent?.() === false) return;
           current.send(
             JSON.stringify({
               type: "auth",
@@ -348,7 +349,7 @@ export class SyncServerProvider implements SyncProvider {
           );
         });
         current.addEventListener("message", event => {
-          if (stopped || scope !== controller) return;
+          if (stopped || scope !== controller || callbacks.isCurrent?.() === false) return;
           try {
             if (typeof event.data !== "string" || event.data.length > 4096) throw new Error();
             const message = JSON.parse(event.data) as { type?: unknown; heartbeatMs?: unknown };

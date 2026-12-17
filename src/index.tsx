@@ -10,9 +10,10 @@ export default definePlugin({
   create: () => ({
     activate(context) {
       context.sync.register({
+        ...{ background: "scoped-fetch-v1" as const },
         id: context.pluginId,
         name: "Tau Sync Server",
-        create: config => createSyncServerProvider(config, context.fetch, context.websocket),
+        create: (config, sessionFetch = context.fetch) => createSyncServerProvider(config, sessionFetch, context.websocket),
       });
       context.settings.register({ id: "sync", title: messages.ref("name"), target: "sync", form });
     },
