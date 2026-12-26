@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { Authenticator, bearer } from "./auth";
 import { loadConfig, type Config, type Env } from "./config";
+import { prepareArchive, archiveRequest, type Access } from "./archive";
 import { Metadata } from "./metadata";
 import { failure, log, record } from "./protocol";
 
@@ -30,6 +31,7 @@ export class SyncHub extends DurableObject<Env> {
     this.config = loadConfig(env);
     this.auth = new Authenticator(this.config);
     this.metadata = new Metadata(ctx.storage);
+    prepareArchive(this.metadata.sql);
   }
   private sockets(): WebSocket[] {
     return this.ctx.getWebSockets().filter(socket => !this.attachment(socket).closed);
@@ -124,6 +126,9 @@ export class SyncHub extends DurableObject<Env> {
   }
   ready(): boolean {
     return this.ctx.storage.sql.exec("SELECT 1 AS ready").one().ready === 1;
+  }
+  async archive(namespace: string, body: unknown, access: Access) {
+    return archiveRequest(this.metadata, this.env.BLOBS, namespace, body, access);
   }
   async beginUpload(namespace: string): Promise<string> {
     const blob = this.metadata.beginUpload(namespace);

@@ -1,0 +1,180 @@
+import {
+  actor,
+  allow,
+  digest,
+  hash,
+  library,
+  readPeer,
+  rootFor,
+  scope,
+  valid,
+  type Ledger,
+} from "./archive-format";
+import type { Metadata, StoredObject } from "./metadata";
+import { ProtocolError, record } from "./protocol";
+
+export type Access = { automatic: boolean; device: string };
+export type RequestData = Record<string, unknown>;
+export type Enrollment = { actor: string; credential: string; digest: string; fork: number };
+
+export function prepareArchive(sql: SqlStorage) {
+  sql.exec(`
+    CREATE TABLE IF NOT EXISTS archive_enrollment(
+      target TEXT NOT NULL,actor TEXT NOT NULL,credential TEXT NOT NULL,digest TEXT NOT NULL,
+      fork INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(target,actor));
+    CREATE TABLE IF NOT EXISTS archive_joining(target TEXT PRIMARY KEY,expires INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS archive_head(target TEXT PRIMARY KEY,ledger TEXT NOT NULL);
+  `);
+}
+
+export class Archive {
+  readonly target: string;
+  readonly data: string;
+  readonly sql: SqlStorage;
+  constructor(
+    readonly db: Metadata,
+    readonly bucket: R2Bucket,
+    readonly ns: string,
+    readonly root: string
+  ) {
+    valid(library(root) === root);
+    this.target = digest(db.generation + "/" + ns + "/" + root);
+    this.data = root + "data/epoch-1/";
+    this.sql = db.sql;
+  }
+  load(): Ledger | undefined {
+    const row = this.sql
+      .exec<{ ledger: string }>("SELECT ledger FROM archive_head WHERE target=?", this.target)
+      .toArray()[0];
+    if (!row) return;
+    const state: Ledger = JSON.parse(row.ledger);
+    valid(state.head.target === this.target && rootFor(scope(state.head)) === this.root);
+    return state;
+  }
+  save(state: Ledger) {
+    this.sql.exec(
+      "INSERT OR REPLACE INTO archive_head VALUES(?,?)",
+      this.target,
+      JSON.stringify(state)
+    );
+  }
+  async bytes(object: StoredObject, limit: number) {
+    valid(object.size > 0 && object.size <= limit);
+    const result = await this.bucket.get(object.blob_key);
+    valid(result && result.size === object.size);
+    const raw = new Uint8Array(await result.arrayBuffer());
+    valid(digest(raw) === object.hash);
+    return raw;
+  }
+  enrollments() {
+    return new Map(
+      this.sql
+        .exec<Enrollment>("SELECT * FROM archive_enrollment WHERE target=?", this.target)
+        .toArray()
+        .map(row => [row.actor, row])
+    );
+  }
+  joining() {
+    return (
+      this.sql
+        .exec("SELECT 1 FROM archive_joining WHERE target=? AND expires>?", this.target, Date.now())
+        .toArray().length > 0
+    );
+  }
+  async enroll(r: RequestData, device: string) {
+    const s = scope(r.scope);
+    const { actor: id, digest: proof, members } = r;
+    valid(
+      actor(id) &&
+        hash(proof) &&
+        Array.isArray(members) &&
+        members.includes(id) &&
+        members.every(actor) &&
+        new Set(members).size === members.length
+    );
+    const file = this.db.get(this.ns, this.root + "peers/" + digest(id) + "/" + proof + ".json");
+    if (!file) return { accepted: false, active: false };
+    const p = readPeer(await this.bytes(file, 1 << 20), file.key.slice(this.root.length), s);
+    valid(p.actor === id && p.kind === "watermark" && p.settled);
+    const accepted = this.db.atomic(() => {
+      if (this.load() || this.db.get(this.ns, file.key)?.blob_key !== file.blob_key) return false;
+      this.sql.exec(
+        `INSERT INTO archive_enrollment(target,actor,credential,digest) VALUES(?,?,?,?)
+        ON CONFLICT(target,actor) DO UPDATE SET digest=excluded.digest,
+        fork=archive_enrollment.fork OR archive_enrollment.credential<>excluded.credential`,
+        this.target,
+        id,
+        device,
+        proof
+      );
+      return !this.enrollments().get(id)?.fork;
+    });
+    return { accepted, active: false };
+  }
+  async command(r: RequestData, access: Access) {
+    const state = this.load();
+    if (r.command === "capability")
+      return access.automatic
+        ? { archive: state ? 1 : 0, automatic: true, target: this.target }
+        : { archive: 0 };
+    allow(access.automatic);
+    if (["joining", "enroll", "status"].includes(String(r.command)))
+      allow(r.target === this.target);
+    if (r.command === "joining") {
+      this.sql.exec("DELETE FROM archive_joining WHERE expires<=?", Date.now());
+      if (!state)
+        this.sql.exec(
+          "INSERT OR REPLACE INTO archive_joining VALUES(?,?)",
+          this.target,
+          Date.now() + 900000
+        );
+      return { accepted: !state };
+    }
+    if (r.command === "status" || r.command === "enroll") {
+      allow(hash(access.device) && actor(r.actor));
+      if (state) {
+        const issuer = state.credentials[access.device];
+        if (
+          r.command === "status" &&
+          state.retired.includes(r.actor) &&
+          (!issuer || issuer === r.actor)
+        )
+          return { active: true, retired: true };
+        allow(issuer === r.actor && state.head.members.includes(issuer));
+        return { active: true, accepted: true };
+      }
+      if (r.command === "status") return { active: false };
+      try {
+        return await this.enroll(r, access.device);
+      } catch (error) {
+        if (error instanceof ProtocolError || error instanceof SyntaxError)
+          return { active: false, accepted: false };
+        throw error;
+      }
+    }
+    allow(false);
+  }
+}
+
+export async function archiveRequest(
+  db: Metadata,
+  bucket: R2Bucket,
+  ns: string,
+  body: unknown,
+  access: Access
+) {
+  try {
+    valid(record(body) && typeof body.command === "string");
+    const root = ["capability", "status", "joining"].includes(body.command)
+      ? body.root
+      : rootFor(scope(body.scope));
+    valid(typeof root === "string");
+    const result = await new Archive(db, bucket, ns, root).command(body, access);
+    return { status: 200, value: result };
+  } catch (error) {
+    if (error instanceof ProtocolError)
+      return { status: error.status, value: { error: error.code } };
+    if (error instanceof SyntaxError) return { status: 409, value: { error: "archive_invalid" } };
+    throw error;
+  }
+}

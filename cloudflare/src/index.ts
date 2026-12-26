@@ -1,3 +1,4 @@
+import { hash, digest } from "./archive-format";
 import { createHash } from "node:crypto";
 import { Authenticator, bearer, credentialQuery } from "./auth";
 import { loadConfig, type Env } from "./config";
@@ -107,6 +108,14 @@ export default {
       const token = bearer(request.headers);
       if (token === undefined || !new Authenticator(config).authorize(token, namespace))
         throw new ProtocolError(401, "unauthorized");
+      const automatic = request.headers.get("X-Tau-Automatic") === "1";
+      const device = request.headers.get("X-Tau-Device");
+      const access = { automatic, device: automatic && hash(device) ? digest(device) : "" };
+      if (path === "/v1/archive" && request.method === "POST") {
+        const input = await controlPayload(request, "archive_invalid", 1024 * 1024);
+        const reply = await hub.archive(namespace, input, access);
+        return json(reply.value, reply.status);
+      }
       if (path === "/metrics" && request.method === "GET") return json(await hub.metrics());
       if (path === "/v1/objects" && request.method === "GET") {
         let limit: number;

@@ -34,6 +34,9 @@ export class Metadata {
     `);
     this.sql.exec("INSERT OR IGNORE INTO meta VALUES('generation',?)", crypto.randomUUID());
   }
+  atomic<T>(body: () => T): T {
+    return this.storage.transactionSync(body);
+  }
   get sql(): SqlStorage {
     return this.storage.sql;
   }
