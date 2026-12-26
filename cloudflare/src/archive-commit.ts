@@ -30,6 +30,7 @@ function directory(
 ): number {
   valid(
     record(node) &&
+      Object.keys(node).length === 3 &&
       integer(node.height) &&
       node.height <= 8 &&
       integer(node.count) &&
@@ -40,7 +41,8 @@ function directory(
   const key = scan.a.root + "archive-v1/directories/" + node.hash + ".bin";
   const page = scan.get<Record<string, unknown>>(key, node.hash, live);
   valid(
-    page.kind === kind &&
+    Object.keys(page).length === 4 &&
+      page.kind === kind &&
       page.height === node.height &&
       page.offset === offset &&
       Array.isArray(page.items) &&
@@ -68,7 +70,8 @@ export function closure(scan: Scan, task: Task, id: string) {
   const doc = scan.get<Record<string, unknown>>(prefix + "roots/" + id + ".bin", id, live);
   const { header: h, pages } = doc;
   valid(
-    doc.format === "tau-replica-archive" &&
+    Object.keys(doc).length === 7 &&
+      doc.format === "tau-replica-archive" &&
       doc.version === 1 &&
       hash(doc.basis) &&
       same(doc.task, task) &&
@@ -85,7 +88,9 @@ export function closure(scan: Scan, task: Task, id: string) {
     rows: [],
   };
   valid(
-    h.format === "tau-replica-rollup" &&
+    Object.keys(h).length === 13 &&
+      Object.keys(pages).length === 3 &&
+      h.format === "tau-replica-rollup" &&
       h.version === 1 &&
       h.source === task.source &&
       h.epoch === task.epoch &&
@@ -120,7 +125,8 @@ export function closure(scan: Scan, task: Task, id: string) {
     const n = directory(scan, live, "parts", pages.sections[section], text => {
       const part = parse(text);
       valid(
-        part.kind === section &&
+        Object.keys(part).length === 5 &&
+          part.kind === section &&
           hash(part.hash) &&
           integer(part.bytes, 1) &&
           integer(part.items, 1) &&
