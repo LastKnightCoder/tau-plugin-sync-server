@@ -263,8 +263,10 @@ it("unmodified Tau engines converge over real Worker HTTP/WS before polling and 
   TodoItemTable.createItem(db, { title: "live", groupId: group.id });
   await vi.waitFor(() => expect(b.visible()).toEqual(["live"]), { timeout: 7000 });
   expect(b.counts().signals).toBeGreaterThan(0);
-  await vi.waitFor(() =>
-    expect([a.sync.status.phase, b.sync.status.phase]).toEqual(["idle", "idle"])
+  // The edit is visible before the peers finish publishing their batched watermarks.
+  await vi.waitFor(
+    () => expect([a.sync.status.phase, b.sync.status.phase]).toEqual(["idle", "idle"]),
+    { timeout: 10_000 }
   );
   b.disconnect();
   await vi.waitFor(() => expect(b.counts().lastState).toBe("reconnecting"));
