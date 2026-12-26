@@ -528,24 +528,44 @@ describe("hibernatable WebSocket contracts", () => {
       b = await socket("other", otherToken);
     await app.control({ action: "alarm", advanceMs: 30_000 });
     await vi.waitFor(() => expect(a.messages.at(-1)?.type).toBe("ping"));
-    a.ws.send(JSON.stringify({ type: "pong" }));
-    await vi.waitFor(async () => {
-      const attachments = await app.control<{ namespace: string; pending: number }[]>({
+    const lastActivity = async () => {
+      const peers = await app.control<{ namespace: string; lastActivityAt: number }[]>({
         action: "attachments",
       });
-      expect(attachments.find(value => value.namespace === "default")?.pending).toBe(0);
-    });
-    await app.control({ action: "alarm", advanceMs: 16_000, namespace: "other" });
+      const peer = peers.find(value => value.namespace === "default");
+      if (!peer) throw new Error("Missing default namespace subscription");
+      return peer.lastActivityAt;
+    };
+    const idle = await lastActivity();
+    a.ws.send(JSON.stringify({ type: "pong" }));
+    await vi.waitFor(async () => expect(await lastActivity()).toBeGreaterThan(idle));
+    await app.control({ action: "alarm", advanceMs: 16_000 });
+    await vi.waitFor(() =>
+      expect(a.messages.filter(message => message.type === "ping")).toHaveLength(2)
+    );
     await vi.waitFor(() => expect(b.closed).toEqual([1008]));
     expect(a.closed).toEqual([]);
     const metrics = (await (await app.request("/metrics")).json()) as { connections: number };
     expect(metrics.connections).toBe(1);
   });
-  it("disconnects an unresponsive notification receiver with bounded pending signals", async () => {
-    const slow = await socket();
-    for (let n = 0; n < 66; n++) await put("many", String(n));
-    await vi.waitFor(() => expect(slow.closed).toEqual([1013]));
-    expect(slow.messages.length).toBeLessThanOrEqual(64);
+  it("coalesces a burst before the first pong and wakes the same subscriber after writes stop", async () => {
+    const peer = await socket();
+    const before = await changes();
+    await app.control({ action: "burst" });
+    await app.mf.unsafeEvictDurableObject("tau-tests", "TestHub", {
+      name: hubName,
+      webSockets: "hibernate",
+    });
+    await vi.waitFor(() =>
+      expect(peer.messages.filter(message => message.type === "change")).toEqual([
+        { type: "change" },
+        { type: "change" },
+      ])
+    );
+    expect(peer.closed).toEqual([]);
+    expect((await changes(before.cursor)).changes).toHaveLength(66);
+    await app.control({ action: "alarm" });
+    await vi.waitFor(() => expect(peer.messages.at(-1)).toEqual({ type: "ping" }));
   });
 });
 

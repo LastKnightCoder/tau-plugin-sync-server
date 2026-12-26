@@ -104,7 +104,7 @@ E2E 另行启动真实 `wrangler dev --local` 进程，直接加载未修改的�
 
 ## 存储、恢复与运维
 
-所有 namespace 共享一个 `SyncHub`，因为 `/v1/ws` 的 namespace 只能在握手后的首帧里取得。连接鉴权后由 attachment 保存 namespace、活动时间和有界待确认通知数；Header 鉴权的待认证状态只保存摘要，绝不保存原始令牌。`acceptWebSocket` 和事件处理方法支持休眠恢复，没有 DO 常驻计时器。alarm 同时调度首帧期限、ping、失活、日志保留期和 GC；没有连接及待维护数据时不安排 alarm。心跳依然会周期性唤醒已连接的 DO。[Hibernation API](https://developers.cloudflare.com/durable-objects/best-practices/websockets/)
+所有 namespace 共享一个 `SyncHub`，因为 `/v1/ws` 的 namespace 只能在握手后的首帧里取得。连接鉴权后由 attachment 保存 namespace、活动时间和下一次通知期限。连续变更先立即唤醒，再由 alarm 合并补发，休眠后仍保留待发状态；Header 鉴权的待认证状态只保存摘要，绝不保存原始令牌。`acceptWebSocket` 和事件处理方法支持休眠恢复，没有 DO 常驻计时器。alarm 同时调度首帧期限、ping、失活、日志保留期和 GC；没有连接及待维护数据时不安排 alarm。心跳依然会周期性唤醒已连接的 DO。[Hibernation API](https://developers.cloudflare.com/durable-objects/best-practices/websockets/)
 
 上传前，DO 登记一项有期限的上传版本；Worker 在背压下计算真实字节数和 SHA-256。定长请求经 `FixedLengthStream` 写入 R2，chunked 请求用一个 5 MiB 缓冲顺序上传 multipart，结束后再提交轻量元数据。对象字节不会经过 DO，也不会整体加载到 Worker 内存。并发请求共享 Worker 的平台内存预算，部署容量仍需根据真实负载评估。[R2 Workers API](https://developers.cloudflare.com/r2/api/workers/workers-api-reference/)
 

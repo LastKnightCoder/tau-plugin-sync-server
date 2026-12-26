@@ -68,7 +68,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	handler := api.New(configuration, blobs, index, notify.NewMemoryHub(16), authentication, logger)
+	handler := api.New(configuration, blobs, index, notify.NewMemoryHub(), authentication, logger)
 	server := &http.Server{Addr: configuration.Address, Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 60 * time.Second, WriteTimeout: 60 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 * 1024}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

@@ -4,6 +4,8 @@ import { loadConfig, type Config, type Env } from "./config";
 import { Metadata } from "./metadata";
 import { failure, log, record } from "./protocol";
 
+const changeIntervalMs = 200;
+
 interface Attachment {
   authenticated: boolean;
   namespace?: string;
@@ -11,7 +13,8 @@ interface Attachment {
   lastActivityAt: number;
   nextPingAt: number;
   authDeadline: number;
-  pending: number;
+  nextChangeAt?: number;
+  changeQueued?: boolean;
   closed: boolean;
 }
 
@@ -46,26 +49,32 @@ export class SyncHub extends DurableObject<Env> {
       log("socket_closed", "send_unavailable", code);
     }
   }
-  private send(socket: WebSocket, message: object): void {
-    const attachment = this.attachment(socket);
-    // Bound unacknowledged notifications even though workerd exposes no bufferedAmount.
-    if (attachment.closed) return;
-    if (++attachment.pending > 64) {
-      this.close(socket, 1013, "resubscribe_required");
-      return;
-    }
-    socket.serializeAttachment(attachment);
+  private send(socket: WebSocket, message: object): boolean {
     try {
       socket.send(JSON.stringify(message));
+      return true;
     } catch {
       this.close(socket, 1013, "resubscribe_required");
+      return false;
     }
   }
+  private notify(socket: WebSocket, attachment: Attachment, now: number): void {
+    attachment.nextChangeAt = now + changeIntervalMs;
+    attachment.changeQueued = false;
+    socket.serializeAttachment(attachment);
+    this.send(socket, { type: "change" });
+  }
   private broadcast(namespace: string): void {
+    const now = Date.now();
     for (const socket of this.sockets()) {
       const attachment = this.attachment(socket);
-      if (attachment.authenticated && attachment.namespace === namespace)
-        this.send(socket, { type: "change" });
+      if (!attachment.authenticated || attachment.namespace !== namespace) continue;
+      if (now >= (attachment.nextChangeAt ?? 0)) this.notify(socket, attachment, now);
+      else if (!attachment.changeQueued) {
+        // 休眠后由 alarm 补发最后一次唤醒，后续写入不延后期限。
+        attachment.changeQueued = true;
+        socket.serializeAttachment(attachment);
+      }
     }
   }
   private schedule(): Promise<void> {
@@ -77,7 +86,11 @@ export class SyncHub extends DurableObject<Env> {
     for (const socket of this.sockets()) {
       const attachment = this.attachment(socket);
       const due = attachment.authenticated
-        ? Math.min(attachment.nextPingAt, attachment.lastActivityAt + this.config.idleTimeoutMs)
+        ? Math.min(
+            attachment.nextPingAt,
+            attachment.lastActivityAt + this.config.idleTimeoutMs,
+            attachment.changeQueued ? (attachment.nextChangeAt ?? 0) : Infinity
+          )
         : attachment.authDeadline;
       next = next === null ? due : Math.min(next, due);
     }
@@ -171,7 +184,6 @@ export class SyncHub extends DurableObject<Env> {
       lastActivityAt: now,
       nextPingAt: now + this.config.heartbeatMs,
       authDeadline: now + this.config.authTimeoutMs,
-      pending: 0,
       closed: false,
       ...(token === undefined ? {} : { credentialDigest: this.auth.digest(token) }),
     };
@@ -216,7 +228,6 @@ export class SyncHub extends DurableObject<Env> {
       } else {
         if (frame.type !== "pong") throw new Error();
         attachment.lastActivityAt = Date.now();
-        attachment.pending = 0;
         socket.serializeAttachment(attachment);
       }
     } catch {
@@ -243,10 +254,14 @@ export class SyncHub extends DurableObject<Env> {
       else if (attachment.authenticated) {
         if (now - attachment.lastActivityAt >= this.config.idleTimeoutMs)
           this.close(socket, 1008, "idle_timeout");
-        else if (now >= attachment.nextPingAt) {
-          attachment.nextPingAt = now + this.config.heartbeatMs;
-          socket.serializeAttachment(attachment);
-          this.send(socket, { type: "ping" });
+        else {
+          if (now >= attachment.nextPingAt) {
+            attachment.nextPingAt = now + this.config.heartbeatMs;
+            socket.serializeAttachment(attachment);
+            if (!this.send(socket, { type: "ping" })) continue;
+          }
+          if (attachment.changeQueued && now >= (attachment.nextChangeAt ?? 0))
+            this.notify(socket, attachment, now);
         }
       }
     }

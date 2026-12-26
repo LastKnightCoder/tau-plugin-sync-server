@@ -56,7 +56,7 @@ func setup(t *testing.T) *fixture {
 	configuration := config.Config{MaxObjectBytes: 1024 * 1024, RateLimit: 1000, MaxConnections: 16, AuthTimeout: 100 * time.Millisecond, Heartbeat: time.Second, IdleTimeout: 2 * time.Second, Retention: time.Hour}
 	authentication, _ := auth.NewStaticTokenAuth(map[string][]string{"private-token-canary": {"a"}, "other-token": {"b"}})
 	logs := &safeLog{}
-	handler := New(configuration, blobs, index, notify.NewMemoryHub(2), authentication, slog.New(slog.NewJSONHandler(logs, nil)))
+	handler := New(configuration, blobs, index, notify.NewMemoryHub(), authentication, slog.New(slog.NewJSONHandler(logs, nil)))
 	server := httptest.NewServer(handler)
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)

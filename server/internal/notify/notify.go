@@ -13,22 +13,18 @@ type Notifier interface {
 	Close()
 }
 type MemoryHub struct {
-	mu       sync.Mutex
-	spaces   map[string]map[chan Signal]bool
-	capacity int
-	closed   bool
+	mu     sync.Mutex
+	spaces map[string]map[chan Signal]bool
+	closed bool
 }
 
-func NewMemoryHub(capacity int) *MemoryHub {
-	if capacity < 1 {
-		capacity = 1
-	}
-	return &MemoryHub{spaces: map[string]map[chan Signal]bool{}, capacity: capacity}
+func NewMemoryHub() *MemoryHub {
+	return &MemoryHub{spaces: map[string]map[chan Signal]bool{}}
 }
 func (h *MemoryHub) Subscribe(namespace string) Subscription {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	channel := make(chan Signal, h.capacity)
+	channel := make(chan Signal, 1)
 	if h.closed {
 		close(channel)
 		return Subscription{channel, func() {}}
@@ -53,12 +49,16 @@ func (h *MemoryHub) Publish(namespace string, signal Signal) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for channel := range h.spaces[namespace] {
+		// Only publishers fill the single slot, and all publishers hold the lock.
+		latest := signal
 		select {
-		case channel <- signal:
+		case queued := <-channel:
+			if queued.Seq > latest.Seq {
+				latest = queued
+			}
 		default:
-			delete(h.spaces[namespace], channel)
-			close(channel)
 		}
+		channel <- latest
 	}
 }
 func (h *MemoryHub) Close() {

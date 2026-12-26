@@ -69,6 +69,16 @@ export class TestHub extends SyncHub {
       case "failGarbage":
         this.failGarbage = command.enabled ?? false;
         break;
+      case "burst": {
+        // Commit in the same turn so the burst fits one window regardless of HTTP latency.
+        const uploads = await Promise.all(
+          Array.from({ length: 66 }, () => this.beginUpload("default"))
+        );
+        await Promise.all(
+          uploads.map((blob, index) => this.put("default", `burst-${index}`, blob, 0, "", true))
+        );
+        break;
+      }
       case "alarm":
         for (const socket of this.ctx.getWebSockets()) {
           const data = socket.deserializeAttachment();
