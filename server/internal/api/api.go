@@ -141,6 +141,9 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		a.fail(w, 403, "archive_required")
 		return
 	}
+	if r.Header.Get("X-Tau-Automatic") == "1" && !metadata.ArchiveProtected(ctx) {
+		ctx = metadata.WithAutomatic(ctx, r.Header.Get("X-Tau-Device"))
+	}
 	r = r.WithContext(ctx)
 	if r.URL.Path == "/metrics" && r.Method == http.MethodGet {
 		writeJSON(w, 200, a.Metrics.Snapshot())
@@ -351,7 +354,7 @@ func (a *API) object(w http.ResponseWriter, r *http.Request, namespace, key stri
 		}
 		blob := namespace + "/" + hex.EncodeToString(random)
 		stored := false
-		if metadata.ArchiveProtected(r.Context()) {
+		if metadata.TrackUpload(r.Context(), key) {
 			if err := a.Index.ReserveArchiveUpload(r.Context(), namespace, blob); err != nil {
 				a.fail(w, 503, "archive_unavailable")
 				return

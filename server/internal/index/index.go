@@ -61,6 +61,7 @@ type MetadataIndex interface {
 }
 type SQLiteIndex struct {
 	archives   map[string]*archiveStore
+	blobs      store.BlobStore
 	db         *sql.DB
 	generation string
 	Now        func() time.Time
@@ -135,6 +136,10 @@ func (i *SQLiteIndex) Put(ctx context.Context, namespace string, object Object, 
 		return Mutation{}, err
 	}
 	defer tx.Rollback()
+	archive, err := i.controlledWrite(ctx, tx, namespace, object.Path)
+	if err != nil {
+		return Mutation{}, err
+	}
 	var old Object
 	err = tx.QueryRowContext(ctx, "SELECT blob,hash,size FROM objects WHERE namespace=? AND key=?", namespace, object.Path).Scan(&old.Blob, &old.Hash, &old.Size)
 	if err != nil && err != sql.ErrNoRows {
@@ -144,11 +149,11 @@ func (i *SQLiteIndex) Put(ctx context.Context, namespace string, object Object, 
 		if old.Hash == object.Hash && old.Size == object.Size {
 			return Mutation{Garbage: []string{object.Blob}}, nil
 		}
-		if immutable || i.archives[namespace] != nil && i.archives[namespace].protected(object.Path) {
+		if immutable || archive != nil && archive.protected(object.Path) {
 			return Mutation{}, ErrConflict
 		}
 	}
-	if archive := i.archives[namespace]; archive != nil {
+	if TrackUpload(ctx, object.Path) {
 		res, err := tx.Exec("DELETE FROM archive_uploads WHERE blob=?", object.Blob)
 		if err != nil {
 			return Mutation{}, err
@@ -156,6 +161,8 @@ func (i *SQLiteIndex) Put(ctx context.Context, namespace string, object Object, 
 		if n, err := res.RowsAffected(); err != nil || n != 1 {
 			return Mutation{}, ErrArchiveDenied
 		}
+	}
+	if archive != nil {
 		if err := archive.publish(ctx, tx, object); err != nil {
 			return Mutation{}, err
 		}
@@ -190,9 +197,13 @@ func (i *SQLiteIndex) Delete(ctx context.Context, namespace string, keys []strin
 		return Mutation{}, err
 	}
 	defer tx.Rollback()
-	if archive := i.archives[namespace]; archive != nil {
-		if err := archive.remove(ctx, tx, keys); err != nil {
+	for _, key := range keys {
+		archive, err := i.controlledWrite(ctx, tx, namespace, key)
+		if err != nil {
 			return Mutation{}, err
+		}
+		if archive != nil && archive.protected(key) {
+			return Mutation{}, ErrArchiveDenied
 		}
 	}
 	result, err := i.deleteObjects(ctx, tx, namespace, keys)
@@ -316,6 +327,11 @@ func (i *SQLiteIndex) Prune(ctx context.Context, before time.Time) error {
 		return err
 	}
 	defer tx.Rollback()
+	if i.blobs != nil {
+		if _, err = tx.ExecContext(ctx, "DELETE FROM archive_joining WHERE expires<=?", i.Now().UnixMilli()); err != nil {
+			return err
+		}
+	}
 	if _, err = tx.ExecContext(ctx, `INSERT INTO floors SELECT namespace,max(seq) FROM changes WHERE created<? GROUP BY namespace ON CONFLICT(namespace) DO UPDATE SET seq=max(floors.seq,excluded.seq)`, before.UnixMilli()); err != nil {
 		return err
 	}
@@ -326,7 +342,7 @@ func (i *SQLiteIndex) Prune(ctx context.Context, before time.Time) error {
 }
 func (i *SQLiteIndex) Garbage(ctx context.Context) ([]string, error) {
 	query := "SELECT blob FROM garbage LIMIT 256"
-	if len(i.archives) > 0 {
+	if i.blobs != nil {
 		query = "SELECT blob FROM garbage WHERE NOT EXISTS (SELECT 1 FROM objects WHERE objects.blob=garbage.blob) LIMIT 256"
 	}
 	rows, err := i.db.QueryContext(ctx, query)

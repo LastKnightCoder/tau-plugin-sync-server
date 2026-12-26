@@ -9,9 +9,18 @@ import (
 // Never use a client-provided deletion list. The snapshot, its immutable files,
 // outstanding event references, and the deletion transaction share one index view.
 func (s *archiveStore) objects(tx *sql.Tx, visit func(string) error) error {
+	if s.automatic {
+		return s.keys(tx, s.root, visit)
+	}
+	return s.keys(tx, "", visit)
+}
+
+// Prefixes come only from checked library paths. Bound the scan to this root
+// even when many unrelated libraries share the same physical namespace.
+func (s *archiveStore) keys(tx *sql.Tx, prefix string, visit func(string) error) error {
 	after := ""
 	for {
-		rows, err := tx.Query("SELECT key FROM objects WHERE namespace=? AND key>? ORDER BY key LIMIT 512", s.namespace, after)
+		rows, err := tx.Query("SELECT key FROM objects WHERE namespace=? AND key GLOB ? AND key>? ORDER BY key LIMIT 512", s.namespace, prefix+"*", after)
 		if err != nil {
 			return err
 		}
@@ -103,7 +112,7 @@ func (i *SQLiteIndex) collectArchive(ctx context.Context, tx *sql.Tx, s *archive
 				drop = append(drop, name)
 			} else {
 				var hash string
-				if tx.QueryRow("SELECT digest FROM archive_tail WHERE namespace=? AND actor=? AND sequence=? AND clock=?", s.namespace, e.Actor, n, clock).Scan(&hash) != nil || hash != digest {
+				if tx.QueryRow("SELECT digest FROM archive_tail WHERE namespace=? AND actor=? AND sequence=? AND clock=?", s.control(), e.Actor, n, clock).Scan(&hash) != nil || hash != digest {
 					return ErrArchiveInvalid
 				}
 				if verifyEventFields(s.root, h.ProtocolEpoch, b, get, live) != nil {
@@ -148,7 +157,7 @@ func (i *SQLiteIndex) collectArchive(ctx context.Context, tx *sql.Tx, s *archive
 		}
 	}
 	var entries int
-	if err = tx.QueryRow("SELECT count(*) FROM archive_tail WHERE namespace=?", s.namespace).Scan(&entries); err != nil || entries != tail {
+	if err = tx.QueryRow("SELECT count(*) FROM archive_tail WHERE namespace=?", s.control()).Scan(&entries); err != nil || entries != tail {
 		return nil, Mutation{}, ErrArchiveInvalid
 	}
 	for _, name := range fields {

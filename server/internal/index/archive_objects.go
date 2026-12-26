@@ -20,13 +20,6 @@ func (s *archiveStore) protected(path string) bool {
 	key, ok := strings.CutPrefix(path, s.root)
 	return !ok || strings.HasPrefix(key, "archive-v1/") || strings.HasPrefix(key, "peers/") || strings.HasPrefix(key, "data/") || strings.HasPrefix(key, "schema-history/") || strings.HasPrefix(key, "schema/") || strings.HasPrefix(key, "profiles/")
 }
-func (s *archiveStore) remove(ctx context.Context, tx *sql.Tx, names []string) error {
-	l, actor, err := s.authorized(ctx, tx)
-	if err != nil || !l.member(actor) || slices.ContainsFunc(names, s.protected) {
-		return ErrArchiveDenied
-	}
-	return nil
-}
 
 type archivePeer struct {
 	Format         string         `json:"format"`
@@ -85,7 +78,7 @@ func (s *archiveStore) report(tx *sql.Tx, l *archiveLedger, actor, key string, b
 		if !known || !l.member(p.Actor) {
 			return ErrArchiveDenied
 		}
-		if _, err = tx.Exec("DELETE FROM archive_holds WHERE namespace=? AND actor=?", s.namespace, p.Actor); err != nil {
+		if _, err = tx.Exec("DELETE FROM archive_holds WHERE namespace=? AND actor=?", s.control(), p.Actor); err != nil {
 			return err
 		}
 		l.changeMembers(slices.DeleteFunc(l.Head.Members, func(a string) bool { return a == p.Actor }))
@@ -108,13 +101,13 @@ func (s *archiveStore) report(tx *sql.Tx, l *archiveLedger, actor, key string, b
 					continue
 				}
 				var stamp int64
-				err = tx.QueryRow("SELECT clock FROM archive_tail WHERE namespace=? AND actor=? AND sequence=?", s.namespace, author, n).Scan(&stamp)
+				err = tx.QueryRow("SELECT clock FROM archive_tail WHERE namespace=? AND actor=? AND sequence=?", s.control(), author, n).Scan(&stamp)
 				if err != nil {
 					return ErrArchiveInvalid
 				}
 				last.Clock = max(last.Clock, stamp)
 			}
-			if _, err = tx.Exec("DELETE FROM archive_holds WHERE namespace=? AND actor=? AND object='join'", s.namespace, actor); err != nil {
+			if _, err = tx.Exec("DELETE FROM archive_holds WHERE namespace=? AND actor=? AND object='join'", s.control(), actor); err != nil {
 				return err
 			}
 		}
@@ -183,10 +176,10 @@ func (s *archiveStore) appendEvent(ctx context.Context, tx *sql.Tx, l *archiveLe
 		return ErrArchiveInvalid
 	}
 	digest := archiveHash(b)
-	if _, err = tx.Exec("INSERT INTO archive_tail VALUES(?,?,?,?,?)", s.namespace, issuer, n, clock, digest); err != nil {
+	if _, err = tx.Exec("INSERT INTO archive_tail VALUES(?,?,?,?,?)", s.control(), issuer, n, clock, digest); err != nil {
 		return ErrArchiveInvalid
 	}
-	_, err = tx.Exec("DELETE FROM archive_holds WHERE namespace=? AND actor=? AND object=?", s.namespace, issuer, digest)
+	_, err = tx.Exec("DELETE FROM archive_holds WHERE namespace=? AND actor=? AND object=?", s.control(), issuer, digest)
 	return err
 }
 
@@ -226,7 +219,7 @@ func (s *archiveStore) publish(ctx context.Context, tx *sql.Tx, o Object) error 
 		}
 		if l.Head.Committed != nil {
 			var held bool
-			if tx.QueryRow("SELECT EXISTS(SELECT 1 FROM archive_holds WHERE namespace=? AND actor=? AND object<>'join')", s.namespace, actor).Scan(&held) != nil || !held {
+			if tx.QueryRow("SELECT EXISTS(SELECT 1 FROM archive_holds WHERE namespace=? AND actor=? AND object<>'join')", s.control(), actor).Scan(&held) != nil || !held {
 				return ErrArchiveDenied
 			}
 		}

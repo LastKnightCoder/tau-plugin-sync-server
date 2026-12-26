@@ -12,10 +12,13 @@ import (
 )
 
 type archiveRequest struct {
-	Digest  string              `json:"digest"`
-	Command string              `json:"command"`
-	Scope   config.ArchiveScope `json:"scope"`
-	Pin     *struct {
+	Members       []string                 `json:"members"`
+	DataScope     *config.ArchiveDataScope `json:"dataScope"`
+	SchemaHistory string                   `json:"schemaHistory"`
+	Digest        string                   `json:"digest"`
+	Command       string                   `json:"command"`
+	Scope         config.ArchiveScope      `json:"scope"`
+	Pin           *struct {
 		Target string `json:"target"`
 		Root   string `json:"root"`
 	} `json:"pin"`
@@ -60,6 +63,9 @@ func (l *archiveLedger) admissible(actor string, n int64) bool {
 
 func (s *archiveStore) register(tx *sql.Tx, l *archiveLedger, digest, issuer string, r archiveRequest) error {
 	h := &l.Head
+	if h.Committed == nil && h.Parent != h.Checkpoint {
+		return ErrArchiveInvalid
+	}
 	if h.Committed != nil || r.Pin != nil {
 		if r.Pin == nil || h.Committed == nil || r.Pin.Target != h.Target || r.Pin.Root != h.Parent {
 			return ErrArchiveInvalid
@@ -79,7 +85,7 @@ func (s *archiveStore) register(tx *sql.Tx, l *archiveLedger, digest, issuer str
 	if !l.member(r.Actor) {
 		l.changeMembers(append(h.Members, r.Actor))
 	}
-	if _, err := tx.Exec("INSERT OR IGNORE INTO archive_holds VALUES(?,?,?)", s.namespace, r.Actor, "join"); err != nil {
+	if _, err := tx.Exec("INSERT OR IGNORE INTO archive_holds VALUES(?,?,?)", s.control(), r.Actor, "join"); err != nil {
 		return err
 	}
 	return s.save(tx, l)
@@ -100,7 +106,7 @@ func (s *archiveStore) stage(tx *sql.Tx, l *archiveLedger, issuer string, r arch
 	if r.Actor != issuer || !l.admissible(issuer, n) {
 		return ErrArchiveDenied
 	}
-	_, err = tx.Exec("INSERT OR IGNORE INTO archive_holds VALUES(?,?,?)", s.namespace, issuer, r.Frame)
+	_, err = tx.Exec("INSERT OR IGNORE INTO archive_holds VALUES(?,?,?)", s.control(), issuer, r.Frame)
 	return err
 }
 
@@ -124,7 +130,7 @@ func (s *archiveStore) claim(tx *sql.Tx, l *archiveLedger, issuer string, t *arc
 // newly arrived, low-clock frame can be hidden below the committed boundary.
 func (s *archiveStore) checkBoundary(tx *sql.Tx, l *archiveLedger, candidate archiveVector) (int64, error) {
 	clock := l.Clock
-	rows, err := tx.Query("SELECT actor,sequence,clock FROM archive_tail WHERE namespace=? ORDER BY actor,sequence", s.namespace)
+	rows, err := tx.Query("SELECT actor,sequence,clock FROM archive_tail WHERE namespace=? ORDER BY actor,sequence", s.control())
 	if err != nil {
 		return 0, err
 	}
@@ -197,7 +203,7 @@ func (s *archiveStore) commit(ctx context.Context, tx *sql.Tx, l *archiveLedger,
 		return err
 	}
 	required := map[string]bool{}
-	rows, err := tx.Query("SELECT digest,actor,sequence,clock FROM archive_tail WHERE namespace=?", s.namespace)
+	rows, err := tx.Query("SELECT digest,actor,sequence,clock FROM archive_tail WHERE namespace=?", s.control())
 	if err != nil {
 		return err
 	}
@@ -226,7 +232,7 @@ func (s *archiveStore) commit(ctx context.Context, tx *sql.Tx, l *archiveLedger,
 	if _, err = verifyArchiveClosure(s.root, task, r.Root, get, func(digest string) error { delete(required, digest); return nil }); err != nil || len(required) > 0 {
 		return ErrArchiveInvalid
 	}
-	if _, err = tx.Exec("DELETE FROM archive_tail WHERE namespace=? AND clock<=?", s.namespace, clock); err != nil {
+	if _, err = tx.Exec("DELETE FROM archive_tail WHERE namespace=? AND clock<=?", s.control(), clock); err != nil {
 		return err
 	}
 	h.Committed = &archiveCommit{Task: *t, Root: r.Root}
@@ -245,18 +251,31 @@ func (i *SQLiteIndex) Archive(ctx context.Context, ns string, raw []byte) (any, 
 		return nil, Mutation{}, ErrArchiveInvalid
 	}
 	s := i.archives[ns]
-	if s == nil {
-		if r.Command == "capability" {
-			return map[string]int{"archive": 0}, Mutation{}, nil
-		}
-		return nil, Mutation{}, ErrArchiveDenied
-	}
 	tx, err := i.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, Mutation{}, err
 	}
 	defer tx.Rollback()
-	l, issuer, err := s.authorized(ctx, tx)
+	if s == nil {
+		var reply any
+		s, reply, err = i.automatic(ctx, tx, ns, r)
+		if err != nil {
+			return nil, Mutation{}, err
+		}
+		if reply != nil {
+			if err = tx.Commit(); err != nil {
+				return nil, Mutation{}, err
+			}
+			return reply, Mutation{}, nil
+		}
+	}
+	var l *archiveLedger
+	var issuer string
+	if s.automatic && r.Command == "read" {
+		l, err = s.load(ctx, tx)
+	} else {
+		l, issuer, err = s.authorized(ctx, tx)
+	}
 	if err != nil {
 		return nil, Mutation{}, err
 	}
@@ -273,12 +292,12 @@ func (i *SQLiteIndex) Archive(ctx context.Context, ns string, raw []byte) (any, 
 		return nil, Mutation{}, ErrArchiveInvalid
 	}
 	if r.Command == "register" {
-		if err = s.register(tx, l, ctx.Value(archiveCredential{}).(string), issuer, r); err != nil {
+		if err = s.register(tx, l, s.credential(ctx), issuer, r); err != nil {
 			return nil, Mutation{}, err
 		}
 	}
 	var holds, joining bool
-	if err = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM archive_holds WHERE namespace=?), EXISTS(SELECT 1 FROM archive_holds WHERE namespace=? AND object='join')", ns, ns).Scan(&holds, &joining); err != nil {
+	if err = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM archive_holds WHERE namespace=?), EXISTS(SELECT 1 FROM archive_holds WHERE namespace=? AND object='join')", s.control(), s.control()).Scan(&holds, &joining); err != nil {
 		return nil, Mutation{}, err
 	}
 	blocked := joining || !l.settled(nil)

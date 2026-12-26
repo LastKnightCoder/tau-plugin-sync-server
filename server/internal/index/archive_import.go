@@ -82,7 +82,7 @@ func (s *archiveStore) importExisting(tx *sql.Tx, l *archiveLedger, a config.Arc
 				return ErrArchiveInvalid
 			}
 			authors[e.Actor] = true
-			if _, err = tx.Exec("INSERT INTO archive_tail VALUES(?,?,?,?,?)", s.namespace, e.Actor, n, stamp, archiveHash(b)); err != nil {
+			if _, err = tx.Exec("INSERT INTO archive_tail VALUES(?,?,?,?,?)", s.control(), e.Actor, n, stamp, archiveHash(b)); err != nil {
 				return ErrArchiveInvalid
 			}
 		case strings.HasPrefix(path, "data/"):
@@ -99,7 +99,7 @@ func (s *archiveStore) importExisting(tx *sql.Tx, l *archiveLedger, a config.Arc
 		return err
 	}
 	highest := archiveVector{}
-	rows, err := tx.Query("SELECT actor,count(*),max(sequence) FROM archive_tail WHERE namespace=? GROUP BY actor", s.namespace)
+	rows, err := tx.Query("SELECT actor,count(*),max(sequence) FROM archive_tail WHERE namespace=? GROUP BY actor", s.control())
 	if err != nil {
 		return err
 	}
@@ -150,7 +150,7 @@ func (s *archiveStore) importExisting(tx *sql.Tx, l *archiveLedger, a config.Arc
 				for author := range applied {
 					if n := applied.sequence(author); n > 0 {
 						var stamp int64
-						if tx.QueryRow("SELECT clock FROM archive_tail WHERE namespace=? AND actor=? AND sequence=?", s.namespace, author, n).Scan(&stamp) != nil {
+						if tx.QueryRow("SELECT clock FROM archive_tail WHERE namespace=? AND actor=? AND sequence=?", s.control(), author, n).Scan(&stamp) != nil {
 							return ErrArchiveInvalid
 						}
 						report.Clock = max(report.Clock, stamp)

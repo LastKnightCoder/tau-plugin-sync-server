@@ -61,31 +61,70 @@ export class SyncServerProvider implements SyncProvider {
     private readonly websocket: PluginWebSocket
   ) {}
   private controlled = false;
+  private automatic = false;
+  #device?: string;
+  bindArchiveDevice(credential: string) {
+    if (!this.automatic || !/^[0-9a-f]{64}$/.test(credential))
+      throw new Error("REPLICA_DEVICE_CREDENTIAL_UNAVAILABLE");
+    this.#device = credential;
+  }
   async archive(input: unknown): Promise<unknown> {
     if (!input || typeof input !== "object") throw new Error("REPLICA_ARCHIVE_INVALID");
     const command = Reflect.get(input, "command");
     const probe = command === "capability";
-    if (!probe && !this.controlled) throw new Error("REPLICA_ARCHIVE_INVALID");
+    const negotiate = probe && Reflect.get(input, "auto") === 1;
+    const upgrade = command === "status" || command === "enroll";
+    const joining = command === "joining";
+    if (
+      joining
+        ? !this.automatic
+        : upgrade
+          ? !this.automatic || !this.#device
+          : !probe && !this.controlled
+    )
+      throw new Error("REPLICA_ARCHIVE_INVALID");
     const response = await this.request(
       "v1/archive",
       {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(input),
+        headers: {
+          "Content-Type": "application/json",
+          ...(negotiate ? { "X-Tau-Automatic": "1" } : {}),
+        },
+        body: JSON.stringify(negotiate ? { command, root: Reflect.get(input, "root") } : input),
       },
       probe ? 30000 : 120000
     );
     if (!response.ok) {
       await response.body?.cancel().catch(() => undefined);
       if (probe && [404, 405, 501].includes(response.status)) return { archive: 0 };
+      if (command === "status" && response.status === 403)
+        throw new Error("REPLICA_ARCHIVE_DEVICE_UNREGISTERED");
       if (command === "collect" && response.status === 403)
         throw new Error("REPLICA_DELETE_FORBIDDEN");
       throw new Error(`SYNC_HTTP_${response.status}`);
     }
     const result = await this.json<unknown>(response);
-    if (probe)
+    if (probe) {
+      this.automatic =
+        !!result &&
+        typeof result === "object" &&
+        negotiate &&
+        Reflect.get(result, "automatic") === true;
       this.controlled =
         !!result && typeof result === "object" && Reflect.get(result, "archive") === 1;
+    } else if (
+      upgrade &&
+      result &&
+      typeof result === "object" &&
+      Reflect.get(result, "active") === true
+    )
+      this.controlled = true;
+    if (probe && this.automatic)
+      return {
+        ...(result as object),
+        deviceScope: JSON.stringify([this.config.url, this.config.namespace]),
+      };
     return result;
   }
   private url(path: string): URL {
@@ -99,10 +138,13 @@ export class SyncServerProvider implements SyncProvider {
     const headers = new Headers(init.headers);
     headers.set("Authorization", `Bearer ${this.config.token}`);
     headers.set("X-Tau-Namespace", this.config.namespace);
+    if (this.automatic) headers.set("X-Tau-Automatic", "1");
+    if (this.#device) headers.set("X-Tau-Device", this.#device);
     if (this.controlled) headers.set("X-Tau-Archive", "1");
     try {
       return await this.fetcher(this.url(path), {
         ...init,
+        ...(this.#device ? { redirect: "error" as const } : {}),
         headers,
         signal: AbortSignal.timeout(timeoutMs),
       });
