@@ -125,7 +125,7 @@ func (i *SQLiteIndex) collectArchive(ctx context.Context, tx *sql.Tx, s *archive
 			if err != nil {
 				return err
 			}
-			p, n, err := s.peer(h.ArchiveScope, name, b, l.Profiles)
+			p, n, err := s.peer(h.ArchiveScope, name, b, l)
 			if err != nil {
 				return err
 			}

@@ -29,20 +29,12 @@ var schemaPath = regexp.MustCompile(`^([1-9][0-9]*)/([a-f0-9]{64})\.json$`)
 // A device's local profile history can legitimately skip another device's
 // intermediate version. Admit it only with the original, matching descriptor.
 func (s *archiveStore) discoverProfiles(tx *sql.Tx, get func(string) ([]byte, error), a *config.Archive, l *archiveLedger) (config.ArchiveScope, error) {
-	origin := a.Scope
-	if a.DataScope != nil {
-		origin.Profile = a.DataScope.Profile
-		origin.SchemaRevision = a.DataScope.SchemaRevision
-	}
-	l.Profiles = map[string]int{a.Scope.Profile: a.Scope.SchemaRevision}
-	if a.SchemaHistory != "" {
-		l.History = a.SchemaHistory
-		if err := s.history(get, l, origin); err != nil {
-			return origin, err
-		}
+	origin, err := s.initialFormats(get, l, *a)
+	if err != nil {
+		return origin, err
 	}
 	prefix := s.root + "schema/epoch-" + strconv.Itoa(a.Scope.ProtocolEpoch) + "/"
-	err := s.keys(tx, prefix, func(key string) error {
+	err = s.keys(tx, prefix, func(key string) error {
 		match := schemaPath.FindStringSubmatch(strings.TrimPrefix(key, prefix))
 		if match == nil {
 			return ErrArchiveInvalid
@@ -51,13 +43,10 @@ func (s *archiveStore) discoverProfiles(tx *sql.Tx, get func(string) ([]byte, er
 		if err != nil {
 			return ErrArchiveInvalid
 		}
-		if n == l.Profiles[match[2]] {
-			return nil
+		version := config.ArchiveDataScope{SchemaRevision: n, Profile: match[2]}
+		if !s.knownFormat(l, version) {
+			a.AdditionalProfiles = append(a.AdditionalProfiles, version)
 		}
-		if n <= origin.SchemaRevision || n >= a.Scope.SchemaRevision || a.DataScope == nil || a.SchemaHistory == "" {
-			return ErrArchiveInvalid
-		}
-		a.AdditionalProfiles = append(a.AdditionalProfiles, config.ArchiveDataScope{SchemaRevision: n, Profile: match[2]})
 		return nil
 	})
 	if err != nil {
@@ -89,7 +78,7 @@ func (s *archiveStore) roster(tx *sql.Tx, get func(string) ([]byte, error), l *a
 		if err != nil {
 			return err
 		}
-		p, n, err := s.peer(l.Head.ArchiveScope, path, raw, l.Profiles)
+		p, n, err := s.peer(l.Head.ArchiveScope, path, raw, l)
 		if err != nil {
 			return err
 		}

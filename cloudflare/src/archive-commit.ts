@@ -7,12 +7,14 @@ import {
   integer,
   parse,
   same,
+  sameLibrary,
   scope,
   valid,
   vector,
   type Task,
 } from "./archive-format";
 import { blocked, boundary, member, tail } from "./archive-ledger";
+import { readyFormat } from "./archive-revisions";
 import { pending, Scan } from "./archive-scan";
 import type { PageInfo } from "./archive-content";
 import { record } from "./protocol";
@@ -54,7 +56,10 @@ function directory(
       seen += directory(scan, live, kind, item, visit, offset + seen, node.height - 1);
     else {
       valid(
-        typeof item === "string" && item && item.length <= 4096 && (kind === "parts" || hash(item))
+        typeof item === "string" &&
+          item &&
+          item.length <= 4096 &&
+          (kind === "parts" || kind === "files" || hash(item))
       );
       visit(item);
       seen++;
@@ -64,10 +69,52 @@ function directory(
   valid(seen === node.count);
   return seen;
 }
+// The payload is opaque. Only immutable file addresses and frame receipts are
+// interpreted here, with precisely the same verification at commit and collection.
+function objectClosure(
+  scan: Scan,
+  task: Task,
+  doc: Record<string, unknown>,
+  prefix: string,
+  live: Set<string>
+) {
+  valid(
+    Object.keys(doc).length === 8 &&
+      doc.format === "tau-replica-archive" &&
+      doc.version === 2 &&
+      same(doc.task, task) &&
+      hash(doc.payload) &&
+      typeof doc.clock === "string"
+  );
+  count(doc.clock);
+  vector(doc.covered);
+  valid(covers(doc.covered, task.candidate));
+  const frames = new Set<string>(),
+    required = new Set<string>([prefix + "pages/" + doc.payload + ".bin"]),
+    listed = new Set<string>();
+  valid(directory(scan, required, "frames", doc.frames, id => frames.add(id)) > 0);
+  let previous = "";
+  directory(scan, live, "files", doc.files, path => {
+    const match = /^(?:pages|directories)\/([a-f0-9]{64})\.bin$/.exec(path);
+    valid(match && path > previous);
+    previous = path;
+    const key = prefix + path;
+    scan.get(key, match[1], listed);
+    required.delete(key);
+  });
+  valid(!required.size);
+  for (const key of listed) {
+    valid(!live.has(key));
+    live.add(key);
+  }
+  return { live, frames, clock: doc.clock, covered: doc.covered };
+}
+
 export function closure(scan: Scan, task: Task, id: string) {
   const prefix = scan.a.root + "archive-v1/",
     live = new Set<string>();
   const doc = scan.get<Record<string, unknown>>(prefix + "roots/" + id + ".bin", id, live);
+  if (task.objects) return objectClosure(scan, task, doc, prefix, live);
   const { header: h, pages } = doc;
   valid(
     Object.keys(doc).length === 7 &&
@@ -172,13 +219,14 @@ export async function commit(a: Archive, r: RequestData, access: Access) {
   valid(hash(id));
   function current() {
     const l = a.load();
-    valid(l && same(scope(l.head), s) && l.head.task && l.head.parent !== id);
+    valid(l && sameLibrary(l.head, s) && l.head.task && l.head.parent !== id);
     const task = l.head.task;
+    valid(same(scope(task), s) && readyFormat(a, l, task));
     valid(task.owner === member(l, access) && same(r.task, task) && !blocked(a, l, task.candidate));
     return { l, task };
   }
-  current();
-  const scan = new Scan(a, "commit/" + id, s);
+  const { task } = current();
+  const scan = new Scan(a, "commit/" + id, s, task.objects);
   if (!(await scan.advance())) return pending;
   return scan.finish(() => {
     const { l, task } = current();

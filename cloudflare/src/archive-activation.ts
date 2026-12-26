@@ -21,6 +21,7 @@ import {
   type Vector,
 } from "./archive-format";
 import { checkEvent, type EventInfo } from "./archive-content";
+import { checkDescriptor, knownFormat } from "./archive-revisions";
 import { Scan, pending } from "./archive-scan";
 import { record } from "./protocol";
 
@@ -47,14 +48,16 @@ type Rollup = {
 
 function rules(scan: Scan, r: RequestData) {
   const { s, a } = scan;
-  const origin = r.dataScope ?? { profile: s.profile, schemaRevision: s.schemaRevision };
+  const input = r.dataScope ?? { profile: s.profile, schemaRevision: s.schemaRevision };
   valid(
-    record(origin) &&
-      hash(origin.profile) &&
-      integer(origin.schemaRevision, 1) &&
-      origin.schemaRevision <= s.schemaRevision
+    record(input) &&
+      Object.keys(input).length === 2 &&
+      hash(input.profile) &&
+      integer(input.schemaRevision, 1) &&
+      input.schemaRevision <= s.schemaRevision
   );
-  const profiles: Record<string, number> = { [s.profile]: s.schemaRevision },
+  const origin = { profile: input.profile, schemaRevision: input.schemaRevision };
+  const profiles: Record<string, number> = { [origin.profile]: origin.schemaRevision },
     witnesses: Record<string, string> = {};
   if (r.schemaHistory) {
     valid(hash(r.schemaHistory));
@@ -78,45 +81,41 @@ function rules(scan: Scan, r: RequestData) {
       profiles[step.profile] = last;
     }
     witnesses[key] = r.schemaHistory;
-  } else valid(same(origin, { schemaRevision: s.schemaRevision, profile: s.profile }));
+  } else valid(r.schemaHistory === undefined && origin.profile === s.profile);
+  // A revision without a new fingerprint is not a step in the client's history.
+  // Both endpoints of that path must still have independent immutable evidence.
+  const required = new Set<number>();
+  if (!r.schemaHistory && origin.schemaRevision !== s.schemaRevision) {
+    required.add(origin.schemaRevision);
+    required.add(s.schemaRevision);
+  }
+  const revisions = new Map(Object.entries(profiles).map(([id, n]) => [n, id]));
   const prefix = a.root + "schema/epoch-1/";
   for (const file of scan.files(prefix)) {
     const match = /^([1-9][0-9]*)\/([0-9a-f]{64})\.json$/.exec(file.key.slice(prefix.length));
     valid(match);
     const rev = Number(match[1]),
       profile = match[2];
-    if (profiles[profile] === rev) continue;
+    if (profiles[profile] === rev && !required.has(rev)) continue;
     valid(
-      r.schemaHistory &&
-        integer(rev, origin.schemaRevision + 1) &&
-        rev < s.schemaRevision &&
-        !profiles[profile] &&
-        !Object.values(profiles).includes(rev)
+      (r.schemaHistory || profile === s.profile) &&
+        rev <= s.schemaRevision &&
+        (!revisions.has(rev) || revisions.get(rev) === profile)
     );
-    const descriptor = scan.summary<Record<string, unknown>>(file);
-    valid(
-      same(descriptor, {
-        protocol: 1,
-        protocolEpoch: 1,
-        schemaRevision: rev,
-        profile,
-        dataScope: origin,
-      })
-    );
+    checkDescriptor(scan.summary(file), profile, rev, origin);
     const material = a.db.get(a.ns, a.root + "profiles/" + profile + ".bin");
     valid(material && scan.summary<string>(material) === profile);
     witnesses[file.key] = file.hash;
     witnesses[material.key] = material.hash;
-    profiles[profile] = rev;
+    profiles[profile] ??= rev;
+    revisions.set(rev, profile);
+    required.delete(rev);
   }
-  return {
-    profiles,
-    witnesses,
-    origin: { profile: origin.profile, schemaRevision: origin.schemaRevision },
-  };
+  valid(!required.size);
+  return { profiles, witnesses, origin };
 }
 
-function roster(scan: Scan, profiles: Record<string, number>) {
+function roster(scan: Scan, declared: ReturnType<typeof rules>) {
   const { s, a } = scan,
     enrolled = a.enrollments();
   const reports = new Map<string, Report>(),
@@ -155,11 +154,13 @@ function roster(scan: Scan, profiles: Record<string, number>) {
       retired.add(p.actor);
       outgoing.set(p.issuer, [...(outgoing.get(p.issuer) ?? []), p.actor]);
     } else {
-      valid(profiles[p.profile] === p.schemaRevision);
+      valid(knownFormat(a, declared, p));
       for (const k of Object.keys(p.applied)) authors.add(k);
       valid(covers(p.applied, report.applied));
       report.applied = p.applied;
       report.watermark = o.hash;
+      report.profile = p.profile;
+      report.schemaRevision = p.schemaRevision;
       report.settled = p.settled;
       latest.set(p.issuer, p);
       if (p.rollup && p.settled) witnessed.set(p.rollup, p);
@@ -290,8 +291,9 @@ function checkpoint(scan: Scan, file: string, origin: Rule) {
 function activate(scan: Scan, r: RequestData, device: string) {
   const { a, s } = scan;
   valid(!a.joining() && !a.load() && actor(r.actor));
-  const { profiles, witnesses, origin } = rules(scan, r);
-  const group = roster(scan, profiles);
+  const declared = rules(scan, r);
+  const { profiles, witnesses, origin } = declared;
+  const group = roster(scan, declared);
   const { members, retired, reports, credentials } = group;
   valid(credentials[device] === r.actor);
   const prefix = a.data + "checkpoints/" + origin.schemaRevision + "/" + origin.profile + "/";

@@ -343,6 +343,73 @@ export function archiveContracts(current: () => App) {
       await lib.write(lib.root + "old.bin", "ordinary upload");
     });
 
+    it.each(["complete", "missing origin", "wrong material", "wrong origin", "fork"])(
+      "accepts repeated fingerprints without history only with matching declarations (%s)",
+      async mode => {
+        const app = current(),
+          lib = library(app, "revision");
+        const { profile } = lib.scope;
+        const scope = { ...lib.scope, schemaRevision: 2 };
+        const dataScope = { profile, schemaRevision: 1 };
+        const descriptor = { protocol: 1, protocolEpoch: 1 };
+        const prefix = lib.root + "schema/epoch-1/";
+        await lib.seed();
+        await lib.write(
+          lib.root + "profiles/" + profile + ".bin",
+          encode({ fingerprint: mode === "wrong material" ? { version: 2 } : fingerprint })
+        );
+        if (mode !== "missing origin")
+          await lib.write(
+            prefix + "1/" + profile + ".json",
+            encode({ ...descriptor, ...dataScope })
+          );
+        await lib.write(
+          prefix + "2/" + profile + ".json",
+          encode({
+            ...descriptor,
+            profile,
+            schemaRevision: 2,
+            dataScope:
+              mode === "wrong origin" ? { ...dataScope, profile: "c".repeat(64) } : dataScope,
+          })
+        );
+        if (mode === "fork") {
+          const other = { version: 2 },
+            id = sha(encode(other));
+          await lib.write(lib.root + "profiles/" + id + ".bin", encode({ fingerprint: other }));
+          await lib.write(
+            prefix + "2/" + id + ".json",
+            encode({ ...descriptor, profile: id, schemaRevision: 2, dataScope })
+          );
+        }
+        await lib.watermark("desk");
+        const digest = await lib.watermark("desk", "2", {}, { schemaRevision: 2 });
+        const { target } = await lib.capability();
+        const registration = {
+          command: "enroll",
+          scope,
+          actor: "desk",
+          digest,
+          members: ["desk"],
+          dataScope,
+          target,
+        };
+        const owner = device();
+        const { active } = await lib.request(registration, owner);
+        expect(active).toBe(mode === "complete");
+        await restart(app);
+        expect((await lib.capability()).active).toBe(mode === "complete");
+        if (active) {
+          const after = await lib.request({ command: "read", scope });
+          expect(after.members).toEqual(["desk"]);
+          expect(after.parent).toBe(scope.checkpoint);
+          await lib.watermark("desk", "3", {}, { schemaRevision: 2 }, owner);
+        } else {
+          await lib.write(lib.root + "ordinary.bin", "no destructive activation");
+        }
+      }
+    );
+
     it.each([
       "unreported",
       "unsettled",

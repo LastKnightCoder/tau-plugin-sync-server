@@ -41,7 +41,11 @@ type archivePeer struct {
 	Rollup         string         `json:"rollup,omitempty"`
 }
 
-func (s *archiveStore) peer(scope config.ArchiveScope, key string, b []byte, history map[string]int) (archivePeer, int64, error) {
+func (p archivePeer) format() config.ArchiveDataScope {
+	return config.ArchiveDataScope{Profile: p.Profile, SchemaRevision: p.SchemaRevision}
+}
+
+func (s *archiveStore) peer(scope config.ArchiveScope, key string, b []byte, history *archiveLedger) (archivePeer, int64, error) {
 	var p archivePeer
 	if len(b) > 1<<20 || archiveDecode(b, &p) != nil || p.Format != "tau-replica-peer" || p.Version != 1 || p.Source != scope.Source || p.Epoch != scope.Epoch ||
 		!config.ValidActor(p.Issuer) || !config.ValidActor(p.Actor) || p.UpdatedAt < 0 || p.UpdatedAt > 9007199254740991 ||
@@ -58,7 +62,10 @@ func (s *archiveStore) peer(scope config.ArchiveScope, key string, b []byte, his
 			return p, 0, ErrArchiveInvalid
 		}
 	case "watermark":
-		if p.Actor != p.Issuer || p.Settled == nil || p.Applied == nil || !p.Applied.valid() || p.ProtocolEpoch != scope.ProtocolEpoch || ((p.SchemaRevision != scope.SchemaRevision || p.Profile != scope.Profile) && (p.SchemaRevision < 1 || history[p.Profile] != p.SchemaRevision)) || p.Checkpoint != scope.Checkpoint || p.Name == "" || len(p.Name) > 256 || p.Rollup != "" && !archiveDigest.MatchString(p.Rollup) {
+		if p.Actor != p.Issuer || p.Settled == nil || p.Applied == nil || !p.Applied.valid() ||
+			p.ProtocolEpoch != scope.ProtocolEpoch || p.Checkpoint != scope.Checkpoint ||
+			p.format() != archiveDataScope(scope) && !s.knownFormat(history, p.format()) ||
+			p.Name == "" || len(p.Name) > 256 || p.Rollup != "" && !archiveDigest.MatchString(p.Rollup) {
 			return p, 0, ErrArchiveInvalid
 		}
 	default:
@@ -67,8 +74,15 @@ func (s *archiveStore) peer(scope config.ArchiveScope, key string, b []byte, his
 	n, err := archiveCounter(p.Sequence, false)
 	return p, n, err
 }
-func (s *archiveStore) report(tx *sql.Tx, l *archiveLedger, actor, key string, b []byte) error {
-	p, n, err := s.peer(l.Head.ArchiveScope, key, b, nil)
+func (s *archiveStore) report(ctx context.Context, tx *sql.Tx, l *archiveLedger, actor, key string, b []byte) error {
+	p, n, err := s.peer(l.Head.ArchiveScope, key, b, l)
+	format := p.format()
+	if err != nil && p.Issuer == actor && p.Kind == "watermark" && archiveDigest.MatchString(p.Profile) && p.SchemaRevision > 0 && !s.knownFormat(l, format) {
+		if err = s.recoverFormat(ctx, tx, l, format); err != nil {
+			return err
+		}
+		p, n, err = s.peer(l.Head.ArchiveScope, key, b, l)
+	}
 	last, known := l.Reports[actor]
 	if err != nil || p.Issuer != actor || n <= last.Sequence {
 		return ErrArchiveInvalid
@@ -87,6 +101,11 @@ func (s *archiveStore) report(tx *sql.Tx, l *archiveLedger, actor, key string, b
 		if !p.Applied.covers(last.Applied) {
 			return ErrArchiveInvalid
 		}
+		if known && l.reportFormat(actor) != format {
+			// The owner may have upgraded while its original task was offline.
+			l.invalidateTask()
+		}
+		last.Format = format
 		last.Applied = *p.Applied
 		last.Watermark = archiveHash(b)
 		last.Settled = *p.Settled
@@ -169,6 +188,12 @@ func (s *archiveStore) appendEvent(ctx context.Context, tx *sql.Tx, l *archiveLe
 		floor = l.Head.Task.Candidate
 	}
 	e, n, clock, err := s.event(l, key, b, floor)
+	if err != nil && e.Actor == issuer && archiveDigest.MatchString(e.Profile) && l.Profiles[e.Profile] == 0 {
+		if err = s.recoverFormat(ctx, tx, l, config.ArchiveDataScope{Profile: e.Profile}); err != nil {
+			return err
+		}
+		e, n, clock, err = s.event(l, key, b, floor)
+	}
 	if err != nil || e.Actor != issuer || !l.admissible(issuer, n) || clock <= max(l.Clock, l.Reports[issuer].Clock) {
 		return ErrArchiveDenied
 	}
@@ -194,6 +219,8 @@ func (s *archiveStore) publish(ctx context.Context, tx *sql.Tx, o Object) error 
 	}
 	data := strings.TrimPrefix(o.Path, s.data)
 	switch {
+	case strings.HasPrefix(path, "schema/"):
+		return s.publishFormat(ctx, tx, l, o)
 	case strings.HasPrefix(path, "archive-v1/"):
 		if l.Head.Task == nil || l.Head.Task.Owner != actor || !archiveObject.MatchString(path) || !strings.HasSuffix(path, "/"+o.Hash+".bin") {
 			return ErrArchiveDenied
@@ -206,7 +233,7 @@ func (s *archiveStore) publish(ctx context.Context, tx *sql.Tx, o Object) error 
 		if err != nil {
 			return ErrArchiveInvalid
 		}
-		return s.report(tx, l, actor, o.Path, b)
+		return s.report(ctx, tx, l, actor, o.Path, b)
 	case strings.HasPrefix(data, "events/"):
 		b, err := s.readBlob(ctx, o)
 		if err != nil {

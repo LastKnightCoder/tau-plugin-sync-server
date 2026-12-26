@@ -22,6 +22,7 @@ export interface Task extends Parent {
   round: string;
   candidate: Vector;
   compact?: boolean;
+  objects?: true;
 }
 export interface Head extends Parent {
   since: number;
@@ -33,6 +34,8 @@ export interface Report {
   sequence: string;
   clock: string;
   watermark?: string;
+  profile?: string;
+  schemaRevision?: number;
   settled: boolean;
   applied: Vector;
 }
@@ -121,6 +124,17 @@ export function scope(value: unknown): Scope {
   );
   return { source, epoch, profile, checkpoint, protocolEpoch, schemaRevision };
 }
+export function sameLibrary(a: Scope, b: Scope) {
+  return (
+    a.source === b.source &&
+    a.epoch === b.epoch &&
+    a.checkpoint === b.checkpoint &&
+    a.protocolEpoch === b.protocolEpoch
+  );
+}
+export function sameFormat(a: Scope, b: Scope) {
+  return a.profile === b.profile && a.schemaRevision === b.schemaRevision;
+}
 export const rootFor = (s: Scope) =>
   "tau-replica-v1/" + digest(canonical([s.source, s.epoch])) + "/";
 export const library = (key: string) => /^tau-replica-v1\/[0-9a-f]{64}\//.exec(key)?.[0];
@@ -131,12 +145,7 @@ export const fieldObject = /^fields\/(chunks|pages|roots)\/[a-f0-9]{64}\.bin$/;
 export const protectedObject = (path: string) =>
   /^(archive-v1|data|profiles|schema|schema-history|peers)\//.test(path);
 
-export function readPeer(
-  raw: Uint8Array,
-  path: string,
-  s: Scope,
-  profiles?: Record<string, number>
-): Peer {
+export function readPeer(raw: Uint8Array, path: string, s: Scope): Peer {
   valid(raw.length <= 1 << 20);
   const p = parse(decode(raw));
   const {
@@ -176,9 +185,6 @@ export function readPeer(
         p.protocolEpoch === s.protocolEpoch &&
         hash(p.profile) &&
         integer(p.schemaRevision, 1) &&
-        (p.profile === s.profile
-          ? p.schemaRevision === s.schemaRevision
-          : profiles?.[p.profile] === p.schemaRevision) &&
         Object.keys(extra).every(k =>
           [
             "settled",

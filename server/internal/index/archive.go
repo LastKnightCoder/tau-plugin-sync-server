@@ -115,6 +115,7 @@ type archiveTask struct {
 	Round     string        `json:"round"`
 	Candidate archiveVector `json:"candidate"`
 	Compact   bool          `json:"compact,omitempty"`
+	Objects   bool          `json:"objects,omitempty"`
 }
 type archiveCommit struct {
 	Root string      `json:"root"`
@@ -127,8 +128,10 @@ type archiveHead struct {
 	Task      *archiveTask   `json:"task,omitempty"`
 	Committed *archiveCommit `json:"committed,omitempty"`
 	Blocked   bool           `json:"blocked,omitempty"`
+	Objects   bool           `json:"objects,omitempty"`
 }
 type archiveReport struct {
+	Format    config.ArchiveDataScope
 	Sequence  int64
 	Clock     int64
 	Applied   archiveVector

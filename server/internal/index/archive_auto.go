@@ -162,7 +162,7 @@ func (i *SQLiteIndex) automatic(ctx context.Context, tx *sql.Tx, ns string, r ar
 			if r.Command == "status" {
 				return nil, map[string]bool{"active": true}, nil
 			}
-			if l.Head.ArchiveScope != r.Scope {
+			if !l.sameLibrary(r.Scope) {
 				return nil, nil, ErrArchiveInvalid
 			}
 			return nil, enrollmentReply{Accepted: true, Active: true}, nil

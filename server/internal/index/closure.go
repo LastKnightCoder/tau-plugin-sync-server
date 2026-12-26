@@ -144,7 +144,7 @@ func (c *closureReader) directory(kind string, node closureDirectory, offset int
 		if node.Height == 0 {
 			var item string
 			if json.Unmarshal(raw, &item) != nil || len(item) == 0 || len(item) > 4096 ||
-				(kind != "parts" && !archiveDigest.MatchString(item)) || count >= node.Count {
+				(kind != "parts" && kind != "files" && !archiveDigest.MatchString(item)) || count >= node.Count {
 				return ErrArchiveInvalid
 			}
 			if visit != nil {
@@ -176,6 +176,13 @@ func verifyArchiveClosure(root string, task json.RawMessage, digest string, get 
 	raw, err := c.object("roots", digest, closureDirectoryLimit)
 	if err != nil {
 		return nil, err
+	}
+	var t archiveTask
+	if json.Unmarshal(task, &t) != nil {
+		return nil, ErrArchiveInvalid
+	}
+	if t.Objects {
+		return c.objectClosure(raw, task, t.Candidate, frameCheck...)
 	}
 	var manifest closureManifest
 	if !closureCanonical(raw, &manifest) || !manifest.valid(task) {

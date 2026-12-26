@@ -7,11 +7,13 @@ import {
   fieldObject,
   oldObject,
   same,
+  sameLibrary,
   scope,
   valid,
   type Peer,
 } from "./archive-format";
 import { blocked, member } from "./archive-ledger";
+import { knownFormat } from "./archive-revisions";
 import { pending, Scan } from "./archive-scan";
 import type { Access, Archive, RequestData } from "./archive";
 
@@ -24,7 +26,7 @@ export async function collect(a: Archive, r: RequestData, access: Access) {
     member(l, access);
     const h = l.head;
     valid(
-      same(scope(h), s) &&
+      sameLibrary(h, s) &&
         h.committed &&
         !h.task &&
         h.target === r.target &&
@@ -38,10 +40,10 @@ export async function collect(a: Archive, r: RequestData, access: Access) {
     );
     return { l, h, committed: h.committed };
   }
-  const { h: initial } = current();
+  const { h: initial, committed } = current();
   const empty = { deleted: 0, bytes: 0 };
   if (initial.reclaimed) return empty;
-  const scan = new Scan(a, "collect/" + initial.parent, s);
+  const scan = new Scan(a, "collect/" + initial.parent, s, committed.task.objects);
   if (!(await scan.advance())) return pending;
   return scan.finish(() => {
     const { l, h, committed } = current();
@@ -87,11 +89,7 @@ export async function collect(a: Archive, r: RequestData, access: Access) {
         continue;
       }
       const last = l.reports[p.issuer];
-      valid(
-        last &&
-          count(p.sequence) <= count(last.sequence) &&
-          l.profiles[p.profile] === p.schemaRevision
-      );
+      valid(last && count(p.sequence) <= count(last.sequence) && knownFormat(a, l, p));
       if (last.watermark === o.hash) {
         live.add(o.key);
         reports.add(p.issuer);

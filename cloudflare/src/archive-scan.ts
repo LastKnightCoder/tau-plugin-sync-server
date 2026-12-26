@@ -11,6 +11,7 @@ import {
   type FieldProof,
 } from "./archive-content";
 import { decode, hash, parse, readPeer, valid, type Scope } from "./archive-format";
+import { profileDigest } from "./archive-revisions";
 import { ProtocolError } from "./protocol";
 
 export const pending = { pending: true, accepted: true, active: false };
@@ -52,30 +53,40 @@ export class Scan {
   constructor(
     readonly a: Archive,
     readonly job: string,
-    readonly s: Scope
+    readonly s: Scope,
+    private readonly objects = false
   ) {}
   async inspect(o: StoredObject) {
     const a = this.a,
       path = o.key.slice(a.root.length),
       data = o.key.slice(a.data.length);
     const read = (limit: number) => a.bytes(o, limit);
-    if (path.startsWith("peers/")) {
-      const b = await read(MiB),
-        p = parse(decode(b));
-      return readPeer(
-        b,
-        path,
-        this.s,
-        p.kind === "watermark" && hash(p.profile)
-          ? { [p.profile]: Number(p.schemaRevision) }
-          : undefined
-      );
+    if (path.startsWith("peers/")) return readPeer(await read(MiB), path, this.s);
+    if (this.objects && /^(schema|schema-history|profiles)\//.test(path)) {
+      await a.verify(o, 64 * MiB);
+      return true;
     }
     if (path.startsWith("schema-history/")) return schemaHistory(await read(48 * MiB));
-    if (path.startsWith("schema/")) return JSON.parse(decode(await read(MiB)));
-    if (path.startsWith("profiles/")) return profileProof(JSON.parse(decode(await read(32 * MiB))));
+    if (path.startsWith("schema/")) return parse(decode(await read(64 * 1024)));
+    if (path.startsWith("profiles/")) return profileDigest(await read(64 * MiB));
     if (path.startsWith("archive-v1/")) {
       if (!path.endsWith("/" + o.hash + ".bin")) return null;
+      if (this.objects) {
+        if (path.startsWith("archive-v1/pages/")) {
+          await a.verify(o, 128 * MiB);
+          return true;
+        }
+        const raw = await read(256 * 1024);
+        if (path.startsWith("archive-v1/roots/")) return parse(decode(raw));
+        // Only the two storage directories have a service-defined format.
+        try {
+          const page = parse(decode(raw));
+          if (page.kind === "frames" || page.kind === "files") return page;
+        } catch {
+          // Opaque files are still bound to their checked content digest.
+        }
+        return true;
+      }
       if (!path.startsWith("archive-v1/pages/")) return parse(decode(await read(256 * 1024)));
       const bytes = await read(66 * MiB);
       if (bytes[0] === 84 && bytes[1] === 82) return inspectPage(bytes);

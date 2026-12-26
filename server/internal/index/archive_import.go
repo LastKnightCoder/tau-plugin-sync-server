@@ -16,16 +16,9 @@ import (
 func (s *archiveStore) importExisting(tx *sql.Tx, l *archiveLedger, a config.Archive) error {
 	ctx := context.Background()
 	get := s.reader(ctx, tx)
-	origin := a.Scope
-	if a.DataScope != nil {
-		origin.Profile = a.DataScope.Profile
-		origin.SchemaRevision = a.DataScope.SchemaRevision
-	}
-	if a.SchemaHistory != "" {
-		l.History = a.SchemaHistory
-		if err := s.history(get, l, origin); err != nil {
-			return err
-		}
+	origin, err := s.initialFormats(get, l, a)
+	if err != nil {
+		return err
 	}
 	if len(a.AdditionalProfiles) > 0 {
 		if err := s.addProfiles(get, l, a); err != nil {
@@ -63,7 +56,7 @@ func (s *archiveStore) importExisting(tx *sql.Tx, l *archiveLedger, a config.Arc
 			if err != nil {
 				return err
 			}
-			p, n, err := s.peer(a.Scope, key, b, l.Profiles)
+			p, n, err := s.peer(a.Scope, key, b, l)
 			if err != nil {
 				return err
 			}
@@ -146,6 +139,7 @@ func (s *archiveStore) importExisting(tx *sql.Tx, l *archiveLedger, a config.Arc
 			report.Applied = applied
 			report.Settled = *item.peer.Settled
 			report.Watermark = item.digest
+			report.Format = item.peer.format()
 			if report.Settled {
 				for author := range applied {
 					if n := applied.sequence(author); n > 0 {
@@ -240,7 +234,7 @@ func (s *archiveStore) ack(ctx context.Context, tx *sql.Tx, l *archiveLedger, ac
 	if err != nil {
 		return err
 	}
-	p, _, err := s.peer(l.Head.ArchiveScope, key, b, nil)
+	p, _, err := s.peer(l.Head.ArchiveScope, key, b, l)
 	if err != nil || p.Kind != "watermark" || p.Actor != actor {
 		return ErrArchiveInvalid
 	}
@@ -284,42 +278,52 @@ func (s *archiveStore) history(get func(string) ([]byte, error), l *archiveLedge
 	return nil
 }
 
+func (s *archiveStore) initialFormats(get func(string) ([]byte, error), l *archiveLedger, a config.Archive) (config.ArchiveScope, error) {
+	origin := a.Scope
+	if a.DataScope != nil {
+		origin.Profile = a.DataScope.Profile
+		origin.SchemaRevision = a.DataScope.SchemaRevision
+	}
+	if a.SchemaHistory != "" {
+		l.History = a.SchemaHistory
+		return origin, s.history(get, l, origin)
+	}
+	if origin.Profile != a.Scope.Profile || origin.SchemaRevision > a.Scope.SchemaRevision {
+		return origin, ErrArchiveInvalid
+	}
+	l.Profiles = map[string]int{origin.Profile: origin.SchemaRevision}
+	if origin.SchemaRevision != a.Scope.SchemaRevision {
+		// A local-only schema revision does not add a second hash to the
+		// client's history. Verify both descriptors against the same material.
+		for _, scope := range []config.ArchiveScope{origin, a.Scope} {
+			if err := s.importDescriptor(get, l, archiveDataScope(scope)); err != nil {
+				return origin, err
+			}
+		}
+	}
+	return origin, nil
+}
+
+func (s *archiveStore) importDescriptor(get func(string) ([]byte, error), l *archiveLedger, version config.ArchiveDataScope) error {
+	path := s.descriptor(version)
+	raw, err := get(path)
+	if err != nil {
+		return err
+	}
+	return s.bindFormat(get, l, path, raw)
+}
+
 // Other devices may have upgraded through intermediate versions which the
 // primary history skipped. Only admit evidence for the original data scope.
 func (s *archiveStore) addProfiles(get func(string) ([]byte, error), l *archiveLedger, a config.Archive) error {
-	l.Witnesses = map[string]string{}
 	for _, extra := range a.AdditionalProfiles {
-		if _, exists := l.Profiles[extra.Profile]; exists {
+		if s.knownFormat(l, extra) || a.DataScope == nil || extra.SchemaRevision <= a.DataScope.SchemaRevision || extra.SchemaRevision >= a.Scope.SchemaRevision ||
+			(a.SchemaHistory == "" && extra.Profile != a.Scope.Profile) {
 			return ErrArchiveInvalid
 		}
-		for _, revision := range l.Profiles {
-			if revision == extra.SchemaRevision {
-				return ErrArchiveInvalid
-			}
-		}
-		path := s.root + "schema/epoch-" + strconv.Itoa(a.Scope.ProtocolEpoch) + "/" + strconv.Itoa(extra.SchemaRevision) + "/" + extra.Profile + ".json"
-		raw, err := get(path)
-		if err != nil {
+		if err := s.importDescriptor(get, l, extra); err != nil {
 			return err
 		}
-		var desc struct {
-			Protocol      int `json:"protocol"`
-			ProtocolEpoch int `json:"protocolEpoch"`
-			config.ArchiveDataScope
-			Origin config.ArchiveDataScope `json:"dataScope"`
-		}
-		if archiveDecode(raw, &desc) != nil || desc.Protocol != 1 || desc.ProtocolEpoch != a.Scope.ProtocolEpoch ||
-			desc.ArchiveDataScope != extra || a.DataScope == nil || desc.Origin != *a.DataScope {
-			return ErrArchiveInvalid
-		}
-		name := s.root + "profiles/" + extra.Profile + ".bin"
-		material, err := get(name)
-		if err != nil || !closureProfile(material, extra.Profile) {
-			return ErrArchiveInvalid
-		}
-		l.Witnesses[path] = archiveHash(raw)
-		l.Witnesses[name] = archiveHash(material)
-		l.Profiles[extra.Profile] = extra.SchemaRevision
 	}
 	return nil
 }

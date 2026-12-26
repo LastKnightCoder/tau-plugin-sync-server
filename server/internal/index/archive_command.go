@@ -35,8 +35,11 @@ type archiveRequest struct {
 func (l *archiveLedger) member(actor string) bool { return slices.Contains(l.Head.Members, actor) }
 func (l *archiveLedger) changeMembers(members []string) {
 	slices.Sort(members)
+	l.Head.Members = members
+	l.invalidateTask()
+}
+func (l *archiveLedger) invalidateTask() {
 	h := &l.Head
-	h.Members = members
 	h.Revision++
 	if h.Task != nil {
 		h.Reclaimed = false
@@ -114,7 +117,12 @@ func (s *archiveStore) claim(tx *sql.Tx, l *archiveLedger, issuer string, t *arc
 	if l.Head.Task != nil {
 		return nil
 	}
-	if t == nil || !reflect.DeepEqual(t.archiveParent, l.Head.archiveParent) || issuer != t.Owner ||
+	if t == nil || !s.canPublish(l, t) {
+		return ErrArchiveInvalid
+	}
+	parent := l.Head.archiveParent
+	parent.ArchiveScope = t.ArchiveScope
+	if !reflect.DeepEqual(t.archiveParent, parent) || issuer != t.Owner ||
 		!archiveRound.MatchString(t.Round) || t.Compact && !l.Head.Reclaimed ||
 		!t.Candidate.valid() || !l.settled(t.Candidate) || !t.Candidate.covers(t.Covered) || t.Covered.covers(t.Candidate) {
 		return ErrArchiveInvalid
@@ -172,7 +180,7 @@ func (s *archiveStore) checkBoundary(tx *sql.Tx, l *archiveLedger, candidate arc
 func (s *archiveStore) commit(ctx context.Context, tx *sql.Tx, l *archiveLedger, issuer string, r archiveRequest, now int64) error {
 	h := &l.Head
 	t := h.Task
-	if t == nil || t.Owner != issuer || !reflect.DeepEqual(t, r.Task) || !l.settled(t.Candidate) || !archiveDigest.MatchString(r.Root) || r.Root == h.Parent {
+	if t == nil || !s.canPublish(l, t) || t.Owner != issuer || !reflect.DeepEqual(t, r.Task) || !l.settled(t.Candidate) || !archiveDigest.MatchString(r.Root) || r.Root == h.Parent {
 		return ErrArchiveInvalid
 	}
 	clock, err := s.checkBoundary(tx, l, t.Candidate)
@@ -188,11 +196,11 @@ func (s *archiveStore) commit(ctx context.Context, tx *sql.Tx, l *archiveLedger,
 		Header struct {
 			Covered archiveVector `json:"covered"`
 		} `json:"header"`
-		Clock string      `json:"clock"`
-		Task  archiveTask `json:"task"`
-		Basis string      `json:"basis"`
+		Covered archiveVector `json:"covered"`
+		Clock   string        `json:"clock"`
+		Task    archiveTask   `json:"task"`
 	}
-	if json.Unmarshal(raw, &doc) != nil || !reflect.DeepEqual(*t, doc.Task) || !archiveDigest.MatchString(doc.Basis) {
+	if json.Unmarshal(raw, &doc) != nil || !reflect.DeepEqual(*t, doc.Task) {
 		return ErrArchiveInvalid
 	}
 	if stamp, err := archiveCounter(doc.Clock, false); err != nil || stamp != clock {
@@ -201,6 +209,10 @@ func (s *archiveStore) commit(ctx context.Context, tx *sql.Tx, l *archiveLedger,
 	task, err := archiveCanonical(t)
 	if err != nil {
 		return err
+	}
+	coverage := doc.Header.Covered
+	if t.Objects {
+		coverage = doc.Covered
 	}
 	required := map[string]bool{}
 	rows, err := tx.Query("SELECT digest,actor,sequence,clock FROM archive_tail WHERE namespace=?", s.control())
@@ -215,7 +227,7 @@ func (s *archiveStore) commit(ctx context.Context, tx *sql.Tx, l *archiveLedger,
 			return err
 		}
 		// A removed member may have uploaded an edit but never announced it.
-		if l.Retired[actor] && doc.Header.Covered.sequence(actor) < sequence {
+		if l.Retired[actor] && coverage.sequence(actor) < sequence {
 			rows.Close()
 			return ErrArchiveInvalid
 		}
@@ -288,7 +300,7 @@ func (i *SQLiteIndex) Archive(ctx context.Context, ns string, raw []byte) (any, 
 		}
 		return map[string]int{"archive": 1}, Mutation{}, nil
 	}
-	if r.Scope != l.Head.ArchiveScope {
+	if !l.sameLibrary(r.Scope) || (r.Command == "claim" || r.Command == "commit") && (r.Task == nil || r.Task.ArchiveScope != r.Scope) {
 		return nil, Mutation{}, ErrArchiveInvalid
 	}
 	if r.Command == "register" {
@@ -305,8 +317,15 @@ func (i *SQLiteIndex) Archive(ctx context.Context, ns string, raw []byte) (any, 
 	var mutation Mutation
 	switch {
 	case r.Command == "read" || r.Command == "register":
-		l.Head.Blocked = blocked
-		result = l.Head
+		view := l.Head
+		view.ArchiveScope = r.Scope
+		view.Objects = true
+		view.Blocked = blocked
+		if view.Task != nil && view.Task.ArchiveScope != r.Scope {
+			view.Task = nil
+			view.Blocked = true
+		}
+		result = view
 	case !l.member(issuer):
 		err = ErrArchiveDenied
 	case r.Command == "ack":

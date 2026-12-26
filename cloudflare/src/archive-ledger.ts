@@ -7,6 +7,8 @@ import {
   hash,
   scope,
   same,
+  sameFormat,
+  sameLibrary,
   count,
   covers,
   vector,
@@ -17,6 +19,7 @@ import {
   readPeer,
   type Report,
   type Ledger,
+  type Peer,
   type Task,
   type Vector,
 } from "./archive-format";
@@ -29,6 +32,7 @@ import {
   type FieldProof,
 } from "./archive-content";
 import { record } from "./protocol";
+import { existingRevision, knownFormat, prepareRevision, readyFormat } from "./archive-revisions";
 import type { StoredObject } from "./metadata";
 
 export function prepareLedger(sql: SqlStorage) {
@@ -73,15 +77,17 @@ export function member(l: Ledger, access: Access) {
   allow(access.automatic && issuer && l.head.members.includes(issuer));
   return issuer;
 }
-function changeMembers(l: Ledger, members: string[]) {
+function invalidateTask(l: Ledger) {
   const h = l.head;
-  h.members = members.sort();
   h.revision++;
   if (h.task) h.reclaimed = false;
   delete h.task;
 }
-function report(a: Archive, l: Ledger, issuer: string, o: StoredObject, b: Uint8Array) {
-  const p = readPeer(b, o.key.slice(a.root.length), l.head);
+function changeMembers(l: Ledger, members: string[]) {
+  l.head.members = members.sort();
+  invalidateTask(l);
+}
+function report(a: Archive, l: Ledger, issuer: string, o: StoredObject, p: Peer) {
   allow(p.issuer === issuer);
   const known = Object.hasOwn(l.reports, issuer);
   const last: Report = known
@@ -98,7 +104,15 @@ function report(a: Archive, l: Ledger, issuer: string, o: StoredObject, b: Uint8
     );
     l.retired.push(p.actor);
   } else {
-    valid(covers(p.applied, last.applied));
+    valid(knownFormat(a, l, p) && covers(p.applied, last.applied));
+    if (
+      known &&
+      ((last.profile ?? l.head.profile) !== p.profile ||
+        (last.schemaRevision ?? l.head.schemaRevision) !== p.schemaRevision)
+    )
+      invalidateTask(l);
+    last.profile = p.profile;
+    last.schemaRevision = p.schemaRevision;
     last.applied = p.applied;
     last.settled = p.settled;
     last.watermark = o.hash;
@@ -126,13 +140,20 @@ export async function prepareWrite(a: Archive, o: StoredObject, access: Access) 
   const before = a.load();
   const path = o.key.slice(a.root.length),
     data = o.key.slice(a.data.length);
-  let bytes: Uint8Array | undefined, event: EventInfo | undefined;
+  let peer: Peer | undefined, event: EventInfo | undefined;
   const fields = new Map<string, FieldProof>();
+  let register: ((l: Ledger) => void) | undefined;
   if (before) {
     member(before, access);
-    if (path.startsWith("peers/")) bytes = await a.bytes(o, 1 << 20);
+    if (path.startsWith("schema/epoch-1/")) register = await prepareRevision(a, o);
+    if (path.startsWith("peers/")) {
+      peer = readPeer(await a.bytes(o, 1 << 20), path, before.head);
+      if (peer.kind === "watermark" && !knownFormat(a, before, peer))
+        register = await existingRevision(a, peer.profile, peer.schemaRevision);
+    }
     if (o.key.startsWith(a.data + "events/")) {
       event = readEvent(await a.bytes(o, 16 << 20));
+      if (!before.profiles[event.profile]) register = await existingRevision(a, event.profile);
       for (const id of new Set(event.fields)) fields.set(id, await verifyField(a, id, false));
     }
   }
@@ -144,6 +165,7 @@ export async function prepareWrite(a: Archive, o: StoredObject, access: Access) 
     if (identical) return;
     allow(before);
     if (old && protectedObject(path)) return true;
+    register?.(l);
     if (path.startsWith("archive-v1/")) {
       allow(
         l.head.task?.owner === issuer &&
@@ -151,8 +173,8 @@ export async function prepareWrite(a: Archive, o: StoredObject, access: Access) 
           path.endsWith("/" + o.hash + ".bin")
       );
     } else if (path.startsWith("peers/")) {
-      valid(bytes);
-      report(a, l, issuer, o, bytes);
+      valid(peer);
+      report(a, l, issuer, o, peer);
     } else if (o.key.startsWith(a.data + "events/")) {
       valid(event && data === "events/" + o.hash + ".bin");
       checkEvent(event, l.head, l.profiles, l.head.task?.candidate ?? l.head.covered);
@@ -230,7 +252,8 @@ export function boundary(a: Archive, l: Ledger, candidate: Vector) {
 
 export function command(a: Archive, l: Ledger, r: RequestData, access: Access) {
   const h = l.head;
-  valid(same(scope(h), r.scope));
+  const requested = scope(r.scope);
+  valid(same(requested, r.scope) && sameLibrary(h, requested));
   if (r.command === "register") {
     const issuer = l.credentials[access.device];
     allow(hash(access.device) && actor(r.actor) && !l.retired.includes(r.actor));
@@ -245,7 +268,17 @@ export function command(a: Archive, l: Ledger, r: RequestData, access: Access) {
     a.sql.exec("INSERT OR IGNORE INTO archive_holds VALUES(?,?,'join')", a.target, r.actor);
     a.save(l);
   }
-  if (r.command === "read" || r.command === "register") return { ...h, blocked: blocked(a, l) };
+  if (r.command === "read" || r.command === "register") {
+    const { task, ...base } = h;
+    const conflict = task && !sameFormat(task, requested);
+    return {
+      ...base,
+      ...requested,
+      objects: true,
+      blocked: !!conflict || blocked(a, l),
+      ...(task && !conflict ? { task } : {}),
+    };
+  }
   const issuer = member(l, access);
   if (r.command === "stage") {
     const n = count(r.sequence);
@@ -258,14 +291,18 @@ export function command(a: Archive, l: Ledger, r: RequestData, access: Access) {
     }
     return {};
   }
-  valid(!blocked(a, l) && r.command === "claim");
+  valid(!blocked(a, l) && r.command === "claim" && readyFormat(a, l, requested));
   if (h.task) return {};
   const t = r.task;
   valid(record(t));
-  const { owner, round, candidate, compact, ...base } = t;
+  const { owner, round, candidate, compact, objects, ...base } = t;
+  valid(
+    objects === true ||
+      (objects === undefined && !h.committed?.task.objects && sameFormat(h, requested))
+  );
   valid(
     same(base, {
-      ...scope(h),
+      ...requested,
       target: h.target,
       parent: h.parent,
       members: h.members,

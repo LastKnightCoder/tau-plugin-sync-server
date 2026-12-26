@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { collect } from "./archive-collect";
 import {
   actor,
@@ -7,6 +8,7 @@ import {
   library,
   readPeer,
   rootFor,
+  sameFormat,
   scope,
   valid,
   type Ledger,
@@ -67,13 +69,32 @@ export class Archive {
   }
   reads = 0;
   readBytes = 0;
-  async bytes(object: StoredObject, limit: number) {
+  private async content(object: StoredObject, limit: number) {
     valid(object.size > 0 && object.size <= limit);
     // Charge failed field reads as well as successful top-level objects.
     this.reads++;
     this.readBytes += object.size;
     const result = await this.bucket.get(object.blob_key);
     valid(result && result.size === object.size);
+    return result;
+  }
+  async verify(object: StoredObject, limit: number) {
+    const result = await this.content(object, limit);
+    const checksum = createHash("sha256");
+    let length = 0;
+    await result.body.pipeTo(
+      new WritableStream<Uint8Array>({
+        write(chunk) {
+          length += chunk.byteLength;
+          valid(length <= object.size);
+          checksum.update(chunk);
+        },
+      })
+    );
+    valid(length === object.size && checksum.digest("hex") === object.hash);
+  }
+  async bytes(object: StoredObject, limit: number) {
+    const result = await this.content(object, limit);
     const raw = new Uint8Array(await result.arrayBuffer());
     valid(digest(raw) === object.hash);
     return raw;
@@ -112,7 +133,7 @@ export class Archive {
       return this.inspect(r, device, members);
     }
     const p = readPeer(await this.bytes(file, 1 << 20), file.key.slice(this.root.length), s);
-    valid(p.actor === id && p.kind === "watermark" && p.settled);
+    valid(p.actor === id && p.kind === "watermark" && sameFormat(s, p) && p.settled);
     const accepted = this.db.atomic(() => {
       if (this.load() || this.db.get(this.ns, file.key)?.blob_key !== file.blob_key) return false;
       this.sql.exec(
