@@ -122,10 +122,9 @@ export class Scan {
       after,
       Date.now() + 3600000
     );
-    let count = 0,
-      total = 0;
+    const full = () => this.a.reads >= 32 || this.a.readBytes >= 8 * MiB;
     const start = after;
-    while (count < 32 && total < 8 * MiB) {
+    while (!full()) {
       const files = sql
         .exec<StoredObject>(
           "SELECT * FROM objects WHERE namespace=? AND key>? AND key<? ORDER BY key LIMIT 128",
@@ -169,24 +168,13 @@ export class Scan {
           file.blob_key,
           encoded
         );
-        count++;
-        total += file.size;
-        if (
-          typeof summary === "object" &&
-          summary &&
-          "links" in summary &&
-          Array.isArray(summary.links)
-        ) {
-          count += summary.links.length;
-          total += (summary as FieldProof).length;
-        }
-        if (count >= 32 || total >= 8 * MiB) break;
+        if (full()) break;
       }
       if (files.length < 128 && after === files.at(-1)?.key) break;
     }
     if (this.current()?.cursor !== start) return false;
     sql.exec("UPDATE archive_scan SET cursor=? WHERE target=?", after, target);
-    return count < 32 && total < 8 * MiB;
+    return !full();
   }
   finish<T>(fn: () => T) {
     const { db, sql, target, root, ns } = this.a;

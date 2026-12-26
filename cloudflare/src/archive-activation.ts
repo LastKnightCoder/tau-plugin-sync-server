@@ -123,14 +123,24 @@ function roster(scan: Scan, profiles: Record<string, number>) {
     retired = new Set<string>(),
     outgoing = new Map<string, string[]>(),
     authors = new Set(enrolled.keys());
-  const statements = new Map<string, { peer: Peer; hash: string }[]>();
-  const seen = new Set<string>(),
+  const latest = new Map<string, Peer>(),
     witnessed = new Map<string, Peer>();
-  for (const o of scan.files(a.root + "peers/")) {
-    const p = scan.summary<Peer>(o);
-    const key = p.issuer + "#" + p.sequence;
-    valid(!seen.has(key));
-    seen.add(key);
+  // Keep one watermark per issuer in memory, even for a long-lived old library.
+  const statements = a.sql.exec<{ summary: string | null; hash: string }>(
+    `
+    SELECT c.summary,o.hash FROM objects o LEFT JOIN archive_checks c
+      ON c.target=? AND c.blob=o.blob_key
+    WHERE o.namespace=? AND o.key>? AND o.key<?
+    ORDER BY json_extract(c.summary,'$.issuer'),length(json_extract(c.summary,'$.sequence')),
+             json_extract(c.summary,'$.sequence')`,
+    a.target,
+    a.ns,
+    a.root + "peers/",
+    a.root + "peers0"
+  );
+  for (const o of statements) {
+    valid(o.summary && o.summary !== "null");
+    const p: Peer = JSON.parse(o.summary);
     authors.add(p.issuer);
     const report: Report = reports.get(p.issuer) ?? {
       sequence: "0",
@@ -138,7 +148,8 @@ function roster(scan: Scan, profiles: Record<string, number>) {
       applied: {},
       settled: false,
     };
-    if (count(p.sequence) > BigInt(report.sequence)) report.sequence = p.sequence;
+    valid(count(p.sequence) > BigInt(report.sequence));
+    report.sequence = p.sequence;
     reports.set(p.issuer, report);
     if (p.kind === "retirement") {
       retired.add(p.actor);
@@ -146,22 +157,12 @@ function roster(scan: Scan, profiles: Record<string, number>) {
     } else {
       valid(profiles[p.profile] === p.schemaRevision);
       for (const k of Object.keys(p.applied)) authors.add(k);
-      const list = statements.get(p.issuer) ?? [];
-      list.push({ peer: p, hash: o.hash });
-      statements.set(p.issuer, list);
-      if (p.rollup && p.settled) witnessed.set(p.rollup, p);
-    }
-  }
-  for (const [id, items] of statements) {
-    const report = reports.get(id);
-    valid(report);
-    for (const { peer: p, hash: h } of items.sort((x, y) =>
-      Number(BigInt(x.peer.sequence) - BigInt(y.peer.sequence))
-    )) {
       valid(covers(p.applied, report.applied));
       report.applied = p.applied;
-      report.watermark = h;
+      report.watermark = o.hash;
       report.settled = p.settled;
+      latest.set(p.issuer, p);
+      if (p.rollup && p.settled) witnessed.set(p.rollup, p);
     }
   }
   const members = [...authors].filter(id => !retired.has(id)).sort();
@@ -172,10 +173,10 @@ function roster(scan: Scan, profiles: Record<string, number>) {
   for (const id of members) {
     const e = enrolled.get(id),
       report = reports.get(id),
-      latest = statements.get(id)?.at(-1)?.peer;
+      watermark = latest.get(id);
     valid(
-      latest?.profile === s.profile &&
-        latest.schemaRevision === s.schemaRevision &&
+      watermark?.profile === s.profile &&
+        watermark.schemaRevision === s.schemaRevision &&
         e &&
         !e.fork &&
         report?.settled &&
@@ -190,7 +191,7 @@ function roster(scan: Scan, profiles: Record<string, number>) {
     for (const id of outgoing.get(issuer) ?? []) {
       if (confirmed.has(id)) continue;
       confirmed.add(id);
-      if (statements.has(id)) queue.push(id);
+      if (latest.has(id)) queue.push(id);
     }
   valid(confirmed.size === retired.size);
   return {

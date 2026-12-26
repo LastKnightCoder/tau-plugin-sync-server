@@ -132,7 +132,8 @@ export class SyncHub extends DurableObject<Env> {
   }
   async archive(namespace: string, body: unknown, access: Access) {
     const reply = await archiveRequest(this.metadata, this.env.BLOBS, namespace, body, access);
-    if (reply.status === 202) await this.schedule();
+    if (record(reply.value) && "deleted" in reply.value && reply.value.deleted) this.broadcast(namespace);
+    if (reply.status === 202 || (record(body) && body.command === "collect")) await this.schedule();
     return reply;
   }
   async beginUpload(namespace: string): Promise<string> {

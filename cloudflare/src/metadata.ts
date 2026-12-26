@@ -109,20 +109,23 @@ export class Metadata {
       return { changed: true, conflict: false };
     });
   }
+  unlink({ namespace, key, blob_key }: StoredObject) {
+    this.sql.exec("DELETE FROM objects WHERE namespace=? AND key=?", namespace, key);
+    this.sql.exec(
+      "INSERT INTO changes(namespace,key,type,created) VALUES(?,?,'delete',?)",
+      namespace,
+      key,
+      Date.now()
+    );
+    this.garbage(blob_key);
+  }
   delete(namespace: string, names: string[]): boolean {
     return this.storage.transactionSync(() => {
       let changed = false;
       for (const key of names) {
         const old = this.get(namespace, key);
         if (!old) continue;
-        this.sql.exec("DELETE FROM objects WHERE namespace=? AND key=?", namespace, key);
-        this.sql.exec(
-          "INSERT INTO changes(namespace,key,type,created) VALUES(?,?,'delete',?)",
-          namespace,
-          key,
-          Date.now()
-        );
-        this.garbage(old.blob_key);
+        this.unlink(old);
         changed = true;
       }
       return changed;

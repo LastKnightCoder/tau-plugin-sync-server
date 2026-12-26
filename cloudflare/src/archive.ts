@@ -1,3 +1,4 @@
+import { collect } from "./archive-collect";
 import {
   actor,
   allow,
@@ -64,8 +65,13 @@ export class Archive {
       JSON.stringify(state)
     );
   }
+  reads = 0;
+  readBytes = 0;
   async bytes(object: StoredObject, limit: number) {
     valid(object.size > 0 && object.size <= limit);
+    // Charge failed field reads as well as successful top-level objects.
+    this.reads++;
+    this.readBytes += object.size;
     const result = await this.bucket.get(object.blob_key);
     valid(result && result.size === object.size);
     const raw = new Uint8Array(await result.arrayBuffer());
@@ -100,6 +106,11 @@ export class Archive {
     );
     const file = this.db.get(this.ns, this.root + "peers/" + digest(id) + "/" + proof + ".json");
     if (!file) return { accepted: false, active: false };
+    const previous = this.enrollments().get(id);
+    if (previous?.credential === device && previous.digest === proof) {
+      if (previous.fork) return { accepted: false, active: false };
+      return this.inspect(r, device, members);
+    }
     const p = readPeer(await this.bytes(file, 1 << 20), file.key.slice(this.root.length), s);
     valid(p.actor === id && p.kind === "watermark" && p.settled);
     const accepted = this.db.atomic(() => {
@@ -115,7 +126,12 @@ export class Archive {
       );
       return !this.enrollments().get(id)?.fork;
     });
-    if (!accepted || this.joining()) return { accepted, active: false };
+    if (!accepted) return { accepted: false, active: false };
+    return this.inspect(r, device, members);
+  }
+  private inspect(r: RequestData, device: string, members: string[]) {
+    const s = scope(r.scope);
+    if (this.joining()) return { accepted: true, active: false };
     const entries = this.enrollments();
     if (members.some(id => !entries.has(id) || entries.get(id)?.fork))
       return { accepted: true, active: false };
@@ -163,6 +179,7 @@ export class Archive {
       }
     }
     allow(state);
+    if (r.command === "collect") return collect(this, r, access);
     if (r.command === "commit") return commit(this, r, access);
     return this.db.atomic(() => command(this, state, r, access));
   }

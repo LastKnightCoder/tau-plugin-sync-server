@@ -4,6 +4,14 @@
 
 这是一套独立服务：依赖与锁文件全部位于本目录，插件 ZIP 仍只包含 `main.js` 与 `manifest.json`。无需 Go、Docker、独立数据库或 R2 S3 访问密钥。运行需要 Cloudflare 账号、已启用的 R2 和处于 active 状态的 Cloudflare DNS 域名。较大对象的摘要计算需要足够的 CPU 预算，建议使用 Workers Paid；费用同时取决于 Workers、DO SQLite、alarm 与 R2 的用量，休眠并不免除心跳唤醒费用。[Workers 限制](https://developers.cloudflare.com/workers/platform/limits/)
 
+## 更新已有服务
+
+保留原来的 `wrangler.toml`、Worker 名称、域名、R2 存储桶、Durable Object 和令牌。先备份索引和对应的 R2 对象，在原来的项目目录中更新代码和依赖，用原配置部署 Worker。不要重新创建桶或重复执行首次安装的迁移。更新设备上的 Tau 和实时同步服务插件即可，无需重新配对。
+
+已登记设备在日常同步中逐台确认，离线设备不会因超时被移除。所有设备就绪后，服务先核实起始快照、设备记录和原始事件。旧快照已裁剪的资料库可能需要补传缺件。原件不足或同一设备发生凭据冲突时保留原有材料。切换按资料库进行，只有已登记的设备可以继续写入。首次登记沿用原空间的信任关系，请只向可信设备提供令牌。已切换的资料库请勿降级到不支持归档的 Worker。
+
+归档和回收会增加 R2 读取、Durable Object 请求与 SQLite 读写。检查分多次请求进行，单个大字段及最终事务仍受运行环境的内存、CPU 与子请求限制。资源不足时检查无法完成，请查看 [Workers 限额](https://developers.cloudflare.com/workers/platform/limits/) 与 [Durable Objects 限额](https://developers.cloudflare.com/durable-objects/platform/limits/)。无需新增绑定、外部数据库或定时任务。
+
 ## 用自己的域名部署：五步
 
 以下命令均在 `cloudflare/` 中运行，需要 Node.js 22 或更新版本。示例域名 `sync.example.com` 必须替换为你自己的子域名；这里没有真实域名、账号或令牌。
@@ -106,7 +114,7 @@ E2E 另行启动真实 `wrangler dev --local` 进程，直接加载未修改的�
 
 所有 namespace 共享一个 `SyncHub`，因为 `/v1/ws` 的 namespace 只能在握手后的首帧里取得。连接鉴权后由 attachment 保存 namespace、活动时间和下一次通知期限。连续变更先立即唤醒，再由 alarm 合并补发，休眠后仍保留待发状态；Header 鉴权的待认证状态只保存摘要，绝不保存原始令牌。`acceptWebSocket` 和事件处理方法支持休眠恢复，没有 DO 常驻计时器。alarm 同时调度首帧期限、ping、失活、日志保留期和 GC；没有连接及待维护数据时不安排 alarm。心跳依然会周期性唤醒已连接的 DO。[Hibernation API](https://developers.cloudflare.com/durable-objects/best-practices/websockets/)
 
-上传前，DO 登记一项有期限的上传版本；Worker 在背压下计算真实字节数和 SHA-256。定长请求经 `FixedLengthStream` 写入 R2，chunked 请求用一个 5 MiB 缓冲顺序上传 multipart，结束后再提交轻量元数据。对象字节不会经过 DO，也不会整体加载到 Worker 内存。并发请求共享 Worker 的平台内存预算，部署容量仍需根据真实负载评估。[R2 Workers API](https://developers.cloudflare.com/r2/api/workers/workers-api-reference/)
+上传前，DO 登记一项有期限的上传版本；Worker 在背压下计算真实字节数和 SHA-256。定长请求经 `FixedLengthStream` 写入 R2，chunked 请求用一个 5 MiB 缓冲顺序上传 multipart，结束后再提交轻量元数据。普通上传流不经过 DO，归档核验时 DO 按需从 R2 读取并验证对象。普通上传不会整体加载到 Worker 内存。并发请求共享 Worker 的平台内存预算，部署容量仍需根据真实负载评估。[R2 Workers API](https://developers.cloudflare.com/r2/api/workers/workers-api-reference/)
 
 元数据替换、递增 seq、变更记录及旧版本回收清单在同一 SQLite 事务内提交。幂等与冲突版本也进入回收队列。提交结果不明时，由 DO 核对引用后回收，Worker 不直接删除可能已经提交的版本。读取期间的短租约保护已选版本，直到 R2 打开对象；GC 仅删除没有元数据引用、上传租约或读取租约的版本，失败留队重试。失联上传的登记到期后也会回收；R2 自身会清除长期未完成的 multipart 上传。不要手工按对象年龄清理 `blobs/`，活对象可以很旧。
 

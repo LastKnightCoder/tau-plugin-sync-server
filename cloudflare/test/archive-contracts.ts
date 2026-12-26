@@ -620,5 +620,114 @@ export function archiveContracts(current: () => App) {
       expect(head.task).toBeUndefined();
       expect(await (await app.request("/v1/objects/" + frame.key)).text()).toBe(frame.body);
     });
+    it("won't replace or reclaim a checkpoint until its replacement is durably readable", async () => {
+      const app = current(),
+        { lib, owner, claim, frame } = await activated(app, "closure");
+      const task = claim("desk"),
+        scope = lib.scope;
+      await lib.request({ command: "claim", scope, task }, owner);
+      const archive = plainArchive(lib, task, frame.hash);
+      const commit = { command: "commit", task, scope, root: archive.digest };
+      const collect = {
+        command: "collect",
+        scope,
+        root: archive.digest,
+        target: task.target,
+        revision: task.revision,
+      };
+      for (const [key, bytes] of archive.blobs)
+        if (key !== archive.anchor) await lib.write(key, bytes, owner);
+      await lib.request(commit, owner, "reject");
+      expect((await lib.read()).parent).toBe(scope.checkpoint);
+      await lib.request(collect, owner, "reject");
+      expect((await app.request("/v1/objects/" + lib.checkpoint)).status).toBe(200);
+      await restart(app);
+      const original = archive.blobs.get(archive.anchor)!;
+      await lib.write(archive.anchor, original, owner);
+      const stale = plainArchive(lib, { ...task, round: randomUUID() }, frame.hash);
+      for (const [key, bytes] of stale.blobs)
+        if (!archive.blobs.has(key)) await lib.write(key, bytes, owner);
+      await lib.request({ ...commit, root: stale.digest }, owner, "reject");
+      expect((await lib.read()).parent).toBe(scope.checkpoint);
+      const orphaned = await interruptedDirectories(lib, owner);
+      let interrupted = false;
+      await lib.request(commit, owner, 200, async () => {
+        await restart(app);
+        expect((await lib.read()).parent).toBe(scope.checkpoint);
+        interrupted = true;
+      });
+      expect(interrupted, "fixture did not span a verification boundary").toBe(true);
+      await restart(app);
+      expect((await lib.read()).parent).toBe(archive.digest);
+      expect(
+        (
+          await app.request("/v1/objects/" + archive.anchor, {
+            method: "DELETE",
+            headers: credentials(owner),
+          })
+        ).status
+      ).toBe(403);
+      const version = await app.control<{ lease: string; blob_key: string }>({
+        action: "acquire",
+        key: archive.anchor,
+      });
+      await app.control({ action: "release", lease: version.lease });
+      await app.bucket.delete(version.blob_key);
+      await lib.request(collect, owner, "reject");
+      expect((await lib.read()).reclaimed).not.toBe(true);
+      expect(await (await app.request("/v1/objects/" + frame.key)).text()).toBe(frame.body);
+      await app.bucket.put(version.blob_key, original);
+      const reader = await app.control<{ lease: string; blob_key: string }>({
+        action: "acquire",
+        key: frame.key,
+      });
+      const tail = lib.event("desk", "2", "11");
+      await lib.request(
+        {
+          command: "stage",
+          scope,
+          target: task.target,
+          parent: archive.digest,
+          revision: task.revision,
+          frame: tail.hash,
+          actor: "desk",
+          sequence: "2",
+        },
+        owner
+      );
+      await lib.request(collect, owner, "reject");
+      expect((await app.request("/v1/objects/" + frame.key)).status).toBe(200);
+      await lib.write(tail.key, tail.body, owner);
+      await app.control({ action: "failGarbage", enabled: true });
+      const racing = lib.event("desk", "3", "12");
+      await lib.request(collect, owner, 200, async () => {
+        await restart(app);
+        await app.control({ action: "failGarbage", enabled: true });
+        await lib.write(racing.key, racing.body, owner);
+      });
+      expect(await (await app.request("/v1/objects/" + racing.key)).text()).toBe(racing.body);
+      expect((await app.request("/v1/objects/" + orphaned[0])).status).toBe(404);
+      expect((await lib.read()).reclaimed).toBe(true);
+      expect((await app.request("/v1/objects/" + frame.key)).status).toBe(404);
+      expect((await app.request("/v1/objects/" + lib.checkpoint)).status).toBe(404);
+      await app.control({ action: "alarm" });
+      expect(await (await app.bucket.get(reader.blob_key))?.text()).toBe(frame.body);
+      await app.control({ action: "release", lease: reader.lease });
+      await app.control({ action: "alarm" });
+      expect(await app.bucket.head(reader.blob_key)).not.toBeNull();
+      await app.control({ action: "failGarbage", enabled: false });
+      await vi.waitFor(async () => {
+        await app.control({ action: "alarm" });
+        expect(await app.bucket.head(reader.blob_key)).toBeNull();
+      });
+      await restart(app);
+      expect(await lib.request(collect, owner)).toMatchObject({ deleted: 0, bytes: 0 });
+      expect(await (await app.request("/v1/objects/" + tail.key)).text()).toBe(tail.body);
+      for (const [name, bytes] of archive.blobs) {
+        const response = await app.request("/v1/objects/" + name);
+        expect(response.status).toBe(200);
+        expect(sha(new Uint8Array(await response.arrayBuffer()))).toBe(sha(bytes));
+      }
+    });
   });
 }
