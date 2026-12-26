@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
 import { runtime, token, otherToken } from "./runtime";
+import { archiveContracts } from "./archive-contracts";
 import { hubName } from "../src/protocol";
 import { loadConfig } from "../src/config";
 import NodeWebSocket from "ws";
@@ -67,6 +68,8 @@ async function socket(namespace = "default", credential = token, header?: string
   await vi.waitFor(() => expect(messages.length + closed.length).toBeGreaterThan(0));
   return { ws, messages, closed };
 }
+
+archiveContracts(() => app);
 
 describe("HTTP byte-object and scope contracts in workerd", () => {
   it("authorizes both token forms and keeps namespaces isolated", async () => {

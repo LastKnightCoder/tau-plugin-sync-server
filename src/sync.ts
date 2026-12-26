@@ -48,7 +48,8 @@ function key(name: string): string {
   if (
     !name ||
     name.length > 4096 ||
-    /[\\:\u0000-\u001f\u007f]/.test(name) ||
+    /[\\:]/.test(name) ||
+    Array.from(name).some(c => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127) ||
     name.split("/").some(part => !part || part === "." || part === "..")
   )
     throw new Error("SYNC_OBJECT_KEY_INVALID");
@@ -83,18 +84,36 @@ export class SyncServerProvider implements SyncProvider {
           : !probe && !this.controlled
     )
       throw new Error("REPLICA_ARCHIVE_INVALID");
-    const response = await this.request(
-      "v1/archive",
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          ...(negotiate ? { "X-Tau-Automatic": "1" } : {}),
+    const next = () =>
+      this.request(
+        "v1/archive",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...(negotiate ? { "X-Tau-Automatic": "1" } : {}),
+          },
+          body: JSON.stringify(negotiate ? { command, root: Reflect.get(input, "root") } : input),
         },
-        body: JSON.stringify(negotiate ? { command, root: Reflect.get(input, "root") } : input),
-      },
-      probe ? 30000 : 120000
-    );
+        probe ? 30000 : 120000
+      );
+    let response = await next();
+    const started = Date.now();
+    while (response.status === 202) {
+      const page = await this.json<unknown>(response);
+      if (
+        !page ||
+        typeof page !== "object" ||
+        Reflect.get(page, "pending") !== true ||
+        (command !== "enroll" && command !== "commit" && command !== "collect")
+      )
+        throw new Error("REPLICA_ARCHIVE_INVALID");
+      if (Date.now() - started >= 90000) {
+        if (command === "enroll") return { accepted: true, active: false };
+        throw new Error("SYNC_HTTP_503");
+      }
+      response = await next();
+    }
     if (!response.ok) {
       await response.body?.cancel().catch(() => undefined);
       if (probe && [404, 405, 501].includes(response.status)) return { archive: 0 };
@@ -302,7 +321,7 @@ export class SyncServerProvider implements SyncProvider {
         key(entry.path);
         files.push({
           path: entry.path,
-          name: entry.path.split("/").at(-1)!,
+          name: entry.path.slice(entry.path.lastIndexOf("/") + 1),
           size: entry.size,
           ...(typeof entry.hash === "string" ? { hash: entry.hash } : {}),
           ...(typeof entry.lastModified === "number" ? { lastModified: entry.lastModified } : {}),

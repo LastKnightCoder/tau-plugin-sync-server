@@ -178,7 +178,8 @@ export default {
         )
           throw new ProtocolError(400, "invalid_delete");
         unavailable = "delete_unavailable";
-        await hub.delete(namespace, payload.names);
+        if (!(await hub.delete(namespace, payload.names, access)))
+          throw new ProtocolError(403, "archive_forbidden");
         return json({ deleted: payload.names });
       }
       if (!path.startsWith("/v1/objects/")) throw new ProtocolError(404, "not_found");
@@ -244,8 +245,14 @@ export default {
               blobKey,
               value.size,
               value.hash,
-              request.headers.get("If-None-Match") === "*"
+              request.headers.get("If-None-Match") === "*",
+              access
             );
+            if ("status" in result && result.status)
+              throw new ProtocolError(
+                result.status,
+                result.status === 403 ? "archive_forbidden" : "archive_invalid"
+              );
             if (result.conflict) throw new ProtocolError(412, "immutable_conflict");
             await hub.record({ uploadedBytes: value.size });
           } catch (error) {
@@ -259,7 +266,8 @@ export default {
         }
         case "DELETE":
           unavailable = "delete_unavailable";
-          await hub.delete(namespace, [key]);
+          if (!(await hub.delete(namespace, [key], access)))
+            throw new ProtocolError(403, "archive_forbidden");
           return json({ ok: true });
         default:
           throw new ProtocolError(405, "method_not_allowed");

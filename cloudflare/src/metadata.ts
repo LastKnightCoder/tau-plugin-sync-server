@@ -69,7 +69,8 @@ export class Metadata {
     blobKey: string,
     size: number,
     hash: string,
-    immutable: boolean
+    immutable: boolean,
+    authorize?: (old: StoredObject | undefined, identical: boolean) => boolean | undefined
   ): { changed: boolean; conflict: boolean } {
     return this.storage.transactionSync(() => {
       const pending = this.sql
@@ -82,8 +83,9 @@ export class Metadata {
         throw new Error("upload_expired");
       const old = this.get(namespace, key);
       const identical = old?.hash === hash && old.size === size;
+      const protectedKey = authorize?.(old, identical);
       this.sql.exec("DELETE FROM uploads WHERE blob_key=?", blobKey);
-      if (identical || (old && immutable)) {
+      if (identical || (old && (immutable || protectedKey))) {
         this.garbage(blobKey);
         return { changed: false, conflict: !identical };
       }
@@ -252,6 +254,7 @@ export class Metadata {
       SELECT min(created)+?+1 AS due FROM changes
       UNION ALL SELECT min(expires) FROM uploads
       UNION ALL SELECT min(expires) FROM reads
+      UNION ALL SELECT min(expires) FROM archive_scan
       UNION ALL SELECT CASE WHEN count(*)>0 THEN ? ELSE NULL END FROM gc_blobs
     )`,
         retentionMs,

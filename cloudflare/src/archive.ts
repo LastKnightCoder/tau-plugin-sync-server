@@ -10,6 +10,10 @@ import {
   valid,
   type Ledger,
 } from "./archive-format";
+import { commit } from "./archive-commit";
+import { tryActivate } from "./archive-activation";
+import { command, prepareLedger } from "./archive-ledger";
+import { prepareScans, pending } from "./archive-scan";
 import type { Metadata, StoredObject } from "./metadata";
 import { ProtocolError, record } from "./protocol";
 
@@ -18,6 +22,8 @@ export type RequestData = Record<string, unknown>;
 export type Enrollment = { actor: string; credential: string; digest: string; fork: number };
 
 export function prepareArchive(sql: SqlStorage) {
+  prepareLedger(sql);
+  prepareScans(sql);
   sql.exec(`
     CREATE TABLE IF NOT EXISTS archive_enrollment(
       target TEXT NOT NULL,actor TEXT NOT NULL,credential TEXT NOT NULL,digest TEXT NOT NULL,
@@ -109,7 +115,11 @@ export class Archive {
       );
       return !this.enrollments().get(id)?.fork;
     });
-    return { accepted, active: false };
+    if (!accepted || this.joining()) return { accepted, active: false };
+    const entries = this.enrollments();
+    if (members.some(id => !entries.has(id) || entries.get(id)?.fork))
+      return { accepted: true, active: false };
+    return tryActivate(this, s, r, device);
   }
   async command(r: RequestData, access: Access) {
     const state = this.load();
@@ -152,7 +162,9 @@ export class Archive {
         throw error;
       }
     }
-    allow(false);
+    allow(state);
+    if (r.command === "commit") return commit(this, r, access);
+    return this.db.atomic(() => command(this, state, r, access));
   }
 }
 
@@ -170,7 +182,7 @@ export async function archiveRequest(
       : rootFor(scope(body.scope));
     valid(typeof root === "string");
     const result = await new Archive(db, bucket, ns, root).command(body, access);
-    return { status: 200, value: result };
+    return { status: result === pending ? 202 : 200, value: result };
   } catch (error) {
     if (error instanceof ProtocolError)
       return { status: error.status, value: { error: error.code } };

@@ -1,9 +1,12 @@
 import { DurableObject } from "cloudflare:workers";
 import { Authenticator, bearer } from "./auth";
 import { loadConfig, type Config, type Env } from "./config";
-import { prepareArchive, archiveRequest, type Access } from "./archive";
+import { allow, library, protectedObject } from "./archive-format";
+import { prepareWrite, member } from "./archive-ledger";
+import { expireScans } from "./archive-scan";
+import { Archive, prepareArchive, archiveRequest, type Access } from "./archive";
 import { Metadata } from "./metadata";
-import { failure, log, record } from "./protocol";
+import { ProtocolError, failure, log, record } from "./protocol";
 
 const changeIntervalMs = 200;
 
@@ -128,7 +131,9 @@ export class SyncHub extends DurableObject<Env> {
     return this.ctx.storage.sql.exec("SELECT 1 AS ready").one().ready === 1;
   }
   async archive(namespace: string, body: unknown, access: Access) {
-    return archiveRequest(this.metadata, this.env.BLOBS, namespace, body, access);
+    const reply = await archiveRequest(this.metadata, this.env.BLOBS, namespace, body, access);
+    if (reply.status === 202) await this.schedule();
+    return reply;
   }
   async beginUpload(namespace: string): Promise<string> {
     const blob = this.metadata.beginUpload(namespace);
@@ -145,16 +150,50 @@ export class SyncHub extends DurableObject<Env> {
     blobKey: string,
     size: number,
     hash: string,
-    immutable: boolean
+    immutable: boolean,
+    access: Access
   ) {
-    const result = this.metadata.put(namespace, key, blobKey, size, hash, immutable);
+    let result;
+    try {
+      const root = library(key);
+      const guard = root
+        ? await prepareWrite(
+            new Archive(this.metadata, this.env.BLOBS, namespace, root),
+            { namespace, key, blob_key: blobKey, size, hash, updated: Date.now() },
+            access
+          )
+        : undefined;
+      result = this.metadata.put(namespace, key, blobKey, size, hash, immutable, guard);
+    } catch (error) {
+      if (error instanceof ProtocolError) return { conflict: false, status: error.status };
+      if (error instanceof SyntaxError || error instanceof TypeError)
+        return { conflict: false, status: 409 };
+      throw error;
+    }
     if (result.changed) this.broadcast(namespace);
     await this.schedule();
     return result;
   }
-  async delete(namespace: string, names: string[]): Promise<void> {
-    if (this.metadata.delete(namespace, names)) this.broadcast(namespace);
-    await this.schedule();
+  async delete(namespace: string, names: string[], access: Access) {
+    try {
+      const checked = new Map<string, boolean>();
+      for (const key of names) {
+        const root = library(key);
+        if (!root) continue;
+        if (!checked.has(root)) {
+          const state = new Archive(this.metadata, this.env.BLOBS, namespace, root).load();
+          if (state) member(state, access);
+          checked.set(root, !!state);
+        }
+        if (checked.get(root)) allow(!protectedObject(key.slice(root.length)));
+      }
+      if (this.metadata.delete(namespace, names)) this.broadcast(namespace);
+      await this.schedule();
+      return true;
+    } catch (error) {
+      if (error instanceof ProtocolError) return false;
+      throw error;
+    }
   }
   list(namespace: string, prefix: string, after: string, limit: number) {
     return this.metadata.list(namespace, prefix, after, limit);
@@ -272,6 +311,7 @@ export class SyncHub extends DurableObject<Env> {
     }
     this.metadata.prune(now - this.config.retentionMs);
     this.metadata.expire(now);
+    expireScans(this.metadata.sql, now);
     try {
       const blobs = this.metadata.garbageBatch();
       if (blobs.length) {

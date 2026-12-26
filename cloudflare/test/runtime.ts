@@ -15,7 +15,7 @@ export async function runtime(variables: Variables = {}) {
       format: "esm",
       platform: "neutral",
       target: "es2022",
-      external: ["cloudflare:workers", "node:crypto"],
+      external: ["cloudflare:workers", "node:crypto", "node:zlib"],
     })
   ).outputFiles[0].text;
   const logs: string[] = [];

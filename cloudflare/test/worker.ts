@@ -4,6 +4,7 @@ import { SyncHub } from "../src/hub";
 import type { Env } from "../src/config";
 
 const applicationLogs: string[] = [];
+const now = Date.now.bind(Date);
 console.warn = (...values: unknown[]) => {
   applicationLogs.push(values.map(String).join(" "));
 };
@@ -52,6 +53,9 @@ export class TestHub extends SyncHub {
       enabled?: boolean;
     }>();
     switch (command.action) {
+      case "advanceClock":
+        Date.now = () => now() + (command.advanceMs ?? 0);
+        break;
       case "logs":
         return Response.json(applicationLogs);
       case "sql":
@@ -75,7 +79,12 @@ export class TestHub extends SyncHub {
           Array.from({ length: 66 }, () => this.beginUpload("default"))
         );
         await Promise.all(
-          uploads.map((blob, index) => this.put("default", `burst-${index}`, blob, 0, "", true))
+          uploads.map((blob, index) =>
+            this.put("default", `burst-${index}`, blob, 0, "", true, {
+              automatic: false,
+              device: "",
+            })
+          )
         );
         break;
       }
