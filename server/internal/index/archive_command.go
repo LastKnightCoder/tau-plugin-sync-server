@@ -179,6 +179,9 @@ func (s *archiveStore) commit(ctx context.Context, tx *sql.Tx, l *archiveLedger,
 		return ErrArchiveInvalid
 	}
 	var doc struct {
+		Header struct {
+			Covered archiveVector `json:"covered"`
+		} `json:"header"`
 		Clock string      `json:"clock"`
 		Task  archiveTask `json:"task"`
 		Basis string      `json:"basis"`
@@ -194,17 +197,25 @@ func (s *archiveStore) commit(ctx context.Context, tx *sql.Tx, l *archiveLedger,
 		return err
 	}
 	required := map[string]bool{}
-	rows, err := tx.Query("SELECT digest FROM archive_tail WHERE namespace=? AND clock<=?", s.namespace, clock)
+	rows, err := tx.Query("SELECT digest,actor,sequence,clock FROM archive_tail WHERE namespace=?", s.namespace)
 	if err != nil {
 		return err
 	}
 	for rows.Next() {
-		var digest string
-		if err = rows.Scan(&digest); err != nil {
+		var digest, actor string
+		var sequence, stamp int64
+		if err = rows.Scan(&digest, &actor, &sequence, &stamp); err != nil {
 			rows.Close()
 			return err
 		}
-		required[digest] = true
+		// A removed member may have uploaded an edit but never announced it.
+		if l.Retired[actor] && doc.Header.Covered.sequence(actor) < sequence {
+			rows.Close()
+			return ErrArchiveInvalid
+		}
+		if stamp <= clock || l.Retired[actor] {
+			required[digest] = true
+		}
 	}
 	if err = rows.Close(); err != nil {
 		return err
