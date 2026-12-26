@@ -69,6 +69,9 @@ func run() error {
 		return err
 	}
 	handler := api.New(configuration, blobs, index, notify.NewMemoryHub(), authentication, logger)
+	if handler.ArchiveError() != nil {
+		return fmt.Errorf("archive_configuration_unavailable")
+	}
 	server := &http.Server{Addr: configuration.Address, Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 60 * time.Second, WriteTimeout: 60 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 * 1024}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

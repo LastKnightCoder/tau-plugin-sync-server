@@ -11,6 +11,7 @@ import (
 )
 
 type Config struct {
+	Archives                                       map[string]Archive
 	Address, DataDir                               string
 	Tokens                                         map[string][]string
 	Retention, AuthTimeout, Heartbeat, IdleTimeout time.Duration
@@ -38,6 +39,9 @@ func Parse(get func(string) string) (Config, error) {
 			namespace = "default"
 		}
 		value.Tokens[token] = []string{namespace}
+	}
+	if err := value.parseArchives(get("TAU_SYNC_ARCHIVES")); err != nil {
+		return Config{}, err
 	}
 	if len(value.Tokens) == 0 {
 		return Config{}, errors.New("access_token_required")

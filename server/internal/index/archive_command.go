@@ -1,0 +1,313 @@
+package index
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"maps"
+	"reflect"
+	"slices"
+
+	"github.com/taunote/tau-sync-server/internal/config"
+)
+
+type archiveRequest struct {
+	Digest  string              `json:"digest"`
+	Command string              `json:"command"`
+	Scope   config.ArchiveScope `json:"scope"`
+	Pin     *struct {
+		Target string `json:"target"`
+		Root   string `json:"root"`
+	} `json:"pin"`
+	Task     *archiveTask `json:"task"`
+	Actor    string       `json:"actor"`
+	Frame    string       `json:"frame"`
+	Sequence string       `json:"sequence"`
+	Target   string       `json:"target"`
+	Parent   string       `json:"parent"`
+	Revision int64        `json:"revision"`
+	Root     string       `json:"root"`
+}
+
+func (l *archiveLedger) member(actor string) bool { return slices.Contains(l.Head.Members, actor) }
+func (l *archiveLedger) changeMembers(members []string) {
+	slices.Sort(members)
+	h := &l.Head
+	h.Members = members
+	h.Revision++
+	if h.Task != nil {
+		h.Reclaimed = false
+	}
+	h.Task = nil
+}
+func (l *archiveLedger) settled(candidate archiveVector) bool {
+	for _, actor := range l.Head.Members {
+		report := l.Reports[actor]
+		if l.Pending[actor] || !report.Settled || !report.Applied.covers(candidate) {
+			return false
+		}
+	}
+	return true
+}
+func (l *archiveLedger) admissible(actor string, n int64) bool {
+	floor := l.Head.Covered
+	if l.Head.Task != nil {
+		floor = l.Head.Task.Candidate
+	}
+	last := l.Reports[actor]
+	return n > floor.sequence(actor) && (!last.Settled || n > last.Applied.sequence(actor))
+}
+
+func (s *archiveStore) register(tx *sql.Tx, l *archiveLedger, digest, issuer string, r archiveRequest) error {
+	h := &l.Head
+	if h.Committed != nil || r.Pin != nil {
+		if r.Pin == nil || h.Committed == nil || r.Pin.Target != h.Target || r.Pin.Root != h.Parent {
+			return ErrArchiveInvalid
+		}
+	}
+	if !config.ValidActor(r.Actor) || l.Retired[r.Actor] {
+		return ErrArchiveDenied
+	}
+	if issuer == "" {
+		if l.member(r.Actor) || slices.Contains(slices.Collect(maps.Values(l.Credentials)), r.Actor) {
+			return ErrArchiveDenied
+		}
+		l.Credentials[digest] = r.Actor
+	} else if issuer != r.Actor {
+		return ErrArchiveDenied
+	}
+	if !l.member(r.Actor) {
+		l.changeMembers(append(h.Members, r.Actor))
+	}
+	if _, err := tx.Exec("INSERT OR IGNORE INTO archive_holds VALUES(?,?,?)", s.namespace, r.Actor, "join"); err != nil {
+		return err
+	}
+	return s.save(tx, l)
+}
+func (s *archiveStore) stage(tx *sql.Tx, l *archiveLedger, issuer string, r archiveRequest) error {
+	h := l.Head
+	n, err := archiveCounter(r.Sequence, false)
+	if err != nil || h.Target != r.Target || h.Parent != r.Parent || h.Revision != r.Revision || !archiveDigest.MatchString(r.Frame) {
+		return ErrArchiveInvalid
+	}
+	var present bool
+	if err = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM objects WHERE namespace=? AND key=?)", s.namespace, s.data+"events/"+r.Frame+".bin").Scan(&present); err != nil {
+		return err
+	}
+	if present {
+		return nil
+	}
+	if r.Actor != issuer || !l.admissible(issuer, n) {
+		return ErrArchiveDenied
+	}
+	_, err = tx.Exec("INSERT OR IGNORE INTO archive_holds VALUES(?,?,?)", s.namespace, issuer, r.Frame)
+	return err
+}
+
+func (s *archiveStore) claim(tx *sql.Tx, l *archiveLedger, issuer string, t *archiveTask) error {
+	if l.Head.Task != nil {
+		return nil
+	}
+	if t == nil || !reflect.DeepEqual(t.archiveParent, l.Head.archiveParent) || issuer != t.Owner ||
+		!archiveRound.MatchString(t.Round) || t.Compact && !l.Head.Reclaimed ||
+		!t.Candidate.valid() || !l.settled(t.Candidate) || !t.Candidate.covers(t.Covered) || t.Covered.covers(t.Candidate) {
+		return ErrArchiveInvalid
+	}
+	if _, err := s.checkBoundary(tx, l, t.Candidate); err != nil {
+		return err
+	}
+	l.Head.Task = t
+	return s.save(tx, l)
+}
+
+// A candidate must be an unbroken prefix of the actual published frames. No
+// newly arrived, low-clock frame can be hidden below the committed boundary.
+func (s *archiveStore) checkBoundary(tx *sql.Tx, l *archiveLedger, candidate archiveVector) (int64, error) {
+	clock := l.Clock
+	rows, err := tx.Query("SELECT actor,sequence,clock FROM archive_tail WHERE namespace=? ORDER BY actor,sequence", s.namespace)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	seen := map[string]int64{}
+	var firstTail int64
+	for rows.Next() {
+		var actor string
+		var seq, stamp int64
+		if err = rows.Scan(&actor, &seq, &stamp); err != nil {
+			return 0, err
+		}
+		if seq > candidate.sequence(actor) {
+			if firstTail == 0 || stamp < firstTail {
+				firstTail = stamp
+			}
+			continue
+		}
+		if seq-l.Head.Covered.sequence(actor) != seen[actor]+1 {
+			return 0, ErrArchiveInvalid
+		}
+		seen[actor]++
+		clock = max(clock, stamp)
+	}
+	if err = rows.Err(); err != nil {
+		return 0, err
+	}
+	for actor := range candidate {
+		if candidate.sequence(actor)-l.Head.Covered.sequence(actor) != seen[actor] {
+			return 0, ErrArchiveInvalid
+		}
+	}
+	if clock <= l.Clock || firstTail != 0 && firstTail <= clock {
+		return 0, ErrArchiveInvalid
+	}
+	return clock, nil
+}
+
+func (s *archiveStore) commit(ctx context.Context, tx *sql.Tx, l *archiveLedger, issuer string, r archiveRequest, now int64) error {
+	h := &l.Head
+	t := h.Task
+	if t == nil || t.Owner != issuer || !reflect.DeepEqual(t, r.Task) || !l.settled(t.Candidate) || !archiveDigest.MatchString(r.Root) || r.Root == h.Parent {
+		return ErrArchiveInvalid
+	}
+	clock, err := s.checkBoundary(tx, l, t.Candidate)
+	if err != nil {
+		return err
+	}
+	get := s.reader(ctx, tx)
+	raw, err := get(s.root + "archive-v1/roots/" + r.Root + ".bin")
+	if err != nil || archiveHash(raw) != r.Root {
+		return ErrArchiveInvalid
+	}
+	var doc struct {
+		Clock string      `json:"clock"`
+		Task  archiveTask `json:"task"`
+		Basis string      `json:"basis"`
+	}
+	if json.Unmarshal(raw, &doc) != nil || !reflect.DeepEqual(*t, doc.Task) || !archiveDigest.MatchString(doc.Basis) {
+		return ErrArchiveInvalid
+	}
+	if stamp, err := archiveCounter(doc.Clock, false); err != nil || stamp != clock {
+		return ErrArchiveInvalid
+	}
+	task, err := archiveCanonical(t)
+	if err != nil {
+		return err
+	}
+	required := map[string]bool{}
+	rows, err := tx.Query("SELECT digest FROM archive_tail WHERE namespace=? AND clock<=?", s.namespace, clock)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var digest string
+		if err = rows.Scan(&digest); err != nil {
+			rows.Close()
+			return err
+		}
+		required[digest] = true
+	}
+	if err = rows.Close(); err != nil {
+		return err
+	}
+	if err = rows.Err(); err != nil {
+		return err
+	}
+	if _, err = verifyArchiveClosure(s.root, task, r.Root, get, func(digest string) error { delete(required, digest); return nil }); err != nil || len(required) > 0 {
+		return ErrArchiveInvalid
+	}
+	if _, err = tx.Exec("DELETE FROM archive_tail WHERE namespace=? AND clock<=?", s.namespace, clock); err != nil {
+		return err
+	}
+	h.Committed = &archiveCommit{Task: *t, Root: r.Root}
+	h.Covered = t.Candidate
+	h.Reclaimed = false
+	h.Parent = r.Root
+	h.Task = nil
+	h.Since = now
+	l.Clock = clock
+	return s.save(tx, l)
+}
+
+func (i *SQLiteIndex) Archive(ctx context.Context, ns string, raw []byte) (any, Mutation, error) {
+	var r archiveRequest
+	if archiveDecode(raw, &r) != nil {
+		return nil, Mutation{}, ErrArchiveInvalid
+	}
+	s := i.archives[ns]
+	if s == nil {
+		if r.Command == "capability" {
+			return map[string]int{"archive": 0}, Mutation{}, nil
+		}
+		return nil, Mutation{}, ErrArchiveDenied
+	}
+	tx, err := i.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, Mutation{}, err
+	}
+	defer tx.Rollback()
+	l, issuer, err := s.authorized(ctx, tx)
+	if err != nil {
+		return nil, Mutation{}, err
+	}
+	if r.Command == "capability" {
+		if r.Root != s.root {
+			return nil, Mutation{}, ErrArchiveDenied
+		}
+		if l.Pending[issuer] {
+			return map[string]any{"archive": 1, "requiresAck": true}, Mutation{}, nil
+		}
+		return map[string]int{"archive": 1}, Mutation{}, nil
+	}
+	if r.Scope != l.Head.ArchiveScope {
+		return nil, Mutation{}, ErrArchiveInvalid
+	}
+	if r.Command == "register" {
+		if err = s.register(tx, l, ctx.Value(archiveCredential{}).(string), issuer, r); err != nil {
+			return nil, Mutation{}, err
+		}
+	}
+	var holds, joining bool
+	if err = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM archive_holds WHERE namespace=?), EXISTS(SELECT 1 FROM archive_holds WHERE namespace=? AND object='join')", ns, ns).Scan(&holds, &joining); err != nil {
+		return nil, Mutation{}, err
+	}
+	blocked := joining || !l.settled(nil)
+	var result any = struct{}{}
+	var mutation Mutation
+	switch {
+	case r.Command == "read" || r.Command == "register":
+		l.Head.Blocked = blocked
+		result = l.Head
+	case !l.member(issuer):
+		err = ErrArchiveDenied
+	case r.Command == "ack":
+		err = s.ack(ctx, tx, l, issuer, r)
+		result = map[string]bool{"accepted": true}
+	case r.Command == "stage":
+		err = s.stage(tx, l, issuer, r)
+	case r.Command == "collect":
+		if !s.collect {
+			err = ErrArchiveDenied
+			break
+		}
+		if holds || blocked {
+			err = ErrArchiveInvalid
+			break
+		}
+		result, mutation, err = i.collectArchive(ctx, tx, s, l, r)
+	case blocked:
+		err = ErrArchiveInvalid
+	case r.Command == "claim":
+		err = s.claim(tx, l, issuer, r.Task)
+	case r.Command == "commit":
+		err = s.commit(ctx, tx, l, issuer, r, i.Now().UnixMilli())
+	default:
+		err = ErrArchiveInvalid
+	}
+	if err != nil {
+		return nil, Mutation{}, err
+	}
+	if err = tx.Commit(); err != nil {
+		return nil, Mutation{}, err
+	}
+	return result, mutation, nil
+}

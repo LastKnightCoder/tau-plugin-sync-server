@@ -31,6 +31,8 @@ type limiterEntry struct {
 	count int
 }
 type API struct {
+	archiveErr    error
+	draining      bool
 	Config        config.Config
 	Blobs         store.BlobStore
 	Index         metadata.MetadataIndex
@@ -51,7 +53,7 @@ type API struct {
 
 func New(configuration config.Config, blobs store.BlobStore, index metadata.MetadataIndex, notifier notify.Notifier, authentication auth.Authenticator, logger *slog.Logger) *API {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &API{Config: configuration, Blobs: blobs, Index: index, Notify: notifier, Auth: authentication, Log: logger, Metrics: &observability.Metrics{}, rates: map[string]limiterEntry{}, ctx: ctx, cancel: cancel, sockets: map[*websocket.Conn]struct{}{}}
+	return &API{archiveErr: index.ConfigureArchives(configuration.Archives, blobs), Config: configuration, Blobs: blobs, Index: index, Notify: notifier, Auth: authentication, Log: logger, Metrics: &observability.Metrics{}, rates: map[string]limiterEntry{}, ctx: ctx, cancel: cancel, sockets: map[*websocket.Conn]struct{}{}}
 }
 func (a *API) fail(w http.ResponseWriter, status int, code string) {
 	a.Metrics.Errors.Add(1)
@@ -105,11 +107,15 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/readyz" && r.Method == http.MethodGet {
 		ctx, cancel := context.WithTimeout(r.Context(), time.Second)
 		defer cancel()
-		if a.ctx.Err() != nil || a.Index.Ready(ctx) != nil || a.Blobs.Ready(ctx) != nil {
+		if a.archiveErr != nil || a.ctx.Err() != nil || a.Index.Ready(ctx) != nil || a.Blobs.Ready(ctx) != nil {
 			a.fail(w, 503, "not_ready")
 			return
 		}
 		writeJSON(w, 200, map[string]bool{"ok": true})
+		return
+	}
+	if a.archiveErr != nil {
+		a.fail(w, 503, "archive_unavailable")
 		return
 	}
 	if !a.allow(r) {
@@ -126,11 +132,23 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		a.fail(w, 401, "unauthorized")
 		return
 	}
+	ctx, err := a.Index.ArchiveAccess(r.Context(), namespace, token)
+	if err != nil {
+		a.fail(w, 403, "archive_forbidden")
+		return
+	}
+	if metadata.ArchiveProtected(ctx) && (r.Method == http.MethodPut || r.Method == http.MethodDelete || r.URL.Path == "/v1/objects/delete") && r.Header.Get("X-Tau-Archive") != "1" {
+		a.fail(w, 403, "archive_required")
+		return
+	}
+	r = r.WithContext(ctx)
 	if r.URL.Path == "/metrics" && r.Method == http.MethodGet {
 		writeJSON(w, 200, a.Metrics.Snapshot())
 		return
 	}
 	switch {
+	case r.URL.Path == "/v1/archive" && r.Method == http.MethodPost:
+		a.archive(w, r, namespace)
 	case r.URL.Path == "/v1/objects" && r.Method == http.MethodGet:
 		a.list(w, r, namespace)
 	case r.URL.Path == "/v1/proofs" && r.Method == http.MethodPost:
@@ -332,6 +350,23 @@ func (a *API) object(w http.ResponseWriter, r *http.Request, namespace, key stri
 			return
 		}
 		blob := namespace + "/" + hex.EncodeToString(random)
+		stored := false
+		if metadata.ArchiveProtected(r.Context()) {
+			if err := a.Index.ReserveArchiveUpload(r.Context(), namespace, blob); err != nil {
+				a.fail(w, 503, "archive_unavailable")
+				return
+			}
+			defer func() {
+				if stored {
+					return
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				if a.Index.AbandonArchiveUpload(ctx, blob) == nil {
+					a.drainArchive()
+				}
+			}()
+		}
 		body := http.MaxBytesReader(w, r.Body, a.Config.MaxObjectBytes)
 		value, err := a.Blobs.Write(r.Context(), blob, body)
 		if err != nil {
@@ -346,11 +381,16 @@ func (a *API) object(w http.ResponseWriter, r *http.Request, namespace, key stri
 		a.objects.Lock()
 		mutation, err := a.Index.Put(r.Context(), namespace, metadata.Object{Path: key, Blob: blob, Size: value.Size, Hash: value.Hash}, r.Header.Get("If-None-Match") == "*")
 		if err == nil {
+			stored = mutation.Changed
 			a.collect(r.Context(), mutation.Garbage)
-		} else if errors.Is(err, metadata.ErrConflict) {
+		} else if errors.Is(err, metadata.ErrConflict) || errors.Is(err, metadata.ErrArchiveDenied) || errors.Is(err, metadata.ErrArchiveInvalid) {
 			_ = a.Blobs.Delete(context.Background(), blob)
 		}
 		a.objects.Unlock()
+		if errors.Is(err, metadata.ErrArchiveDenied) || errors.Is(err, metadata.ErrArchiveInvalid) {
+			a.fail(w, 403, "archive_forbidden")
+			return
+		}
 		if errors.Is(err, metadata.ErrConflict) {
 			a.fail(w, 412, "immutable_conflict")
 			return
@@ -365,7 +405,11 @@ func (a *API) object(w http.ResponseWriter, r *http.Request, namespace, key stri
 		}
 		writeJSON(w, 200, map[string]bool{"ok": true})
 	case http.MethodDelete:
-		if a.delete(r.Context(), namespace, []string{key}) != nil {
+		if err := a.delete(r.Context(), namespace, []string{key}); err != nil {
+			if errors.Is(err, metadata.ErrArchiveDenied) {
+				a.fail(w, 403, "archive_forbidden")
+				return
+			}
 			a.fail(w, 500, "delete_unavailable")
 			return
 		}
@@ -410,7 +454,11 @@ func (a *API) batchDelete(w http.ResponseWriter, r *http.Request, namespace stri
 		}
 		seen[key] = true
 	}
-	if a.delete(r.Context(), namespace, payload.Names) != nil {
+	if err := a.delete(r.Context(), namespace, payload.Names); err != nil {
+		if errors.Is(err, metadata.ErrArchiveDenied) {
+			a.fail(w, 403, "archive_forbidden")
+			return
+		}
 		a.fail(w, 500, "delete_unavailable")
 		return
 	}
@@ -468,7 +516,7 @@ func (a *API) socket(w http.ResponseWriter, r *http.Request) {
 	if header, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok {
 		message.Token = header
 	}
-	if a.Auth.Authorize(message.Token, message.Namespace) != nil {
+	if _, err := a.Index.ArchiveAccess(ctx, message.Namespace, message.Token); err != nil || a.Auth.Authorize(message.Token, message.Namespace) != nil {
 		a.Log.Warn("socket_rejected", "code", "unauthorized")
 		_ = connection.Close(websocket.StatusPolicyViolation, "unauthorized")
 		return
@@ -532,6 +580,10 @@ func (a *API) Maintain(ctx context.Context) error {
 	if err := a.Index.Prune(ctx, time.Now().Add(-a.Config.Retention)); err != nil {
 		return err
 	}
+	if len(a.Config.Archives) > 0 {
+		a.drainArchive()
+		return nil
+	}
 	a.objects.Lock()
 	defer a.objects.Unlock()
 	garbage, err := a.Index.Garbage(ctx)
@@ -558,4 +610,64 @@ func (a *API) Shutdown(ctx context.Context) error {
 		a.cancel()
 		return ctx.Err()
 	}
+}
+
+func (a *API) ArchiveError() error { return a.archiveErr }
+
+func (a *API) archive(w http.ResponseWriter, r *http.Request, ns string) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 2<<20))
+	if err != nil {
+		a.fail(w, 400, "invalid_archive_request")
+		return
+	}
+	a.objects.Lock()
+	result, mutation, err := a.Index.Archive(r.Context(), ns, body)
+	a.objects.Unlock()
+	if err == nil && mutation.Changed {
+		a.Notify.Publish(ns, notify.Signal{Seq: mutation.Seq})
+		a.drainArchive()
+	}
+	if err != nil {
+		switch {
+		case errors.Is(err, metadata.ErrArchiveDenied):
+			a.fail(w, 403, "archive_forbidden")
+		case errors.Is(err, metadata.ErrArchiveInvalid):
+			a.fail(w, 409, "archive_invalid")
+		default:
+			a.fail(w, 503, "archive_unavailable")
+		}
+		return
+	}
+	writeJSON(w, 200, result)
+}
+
+// Committed archives never reuse physical names. Unlink in bounded batches
+// after releasing the metadata transaction and the global HTTP object lock.
+func (a *API) drainArchive() {
+	a.connectionsMu.Lock()
+	defer a.connectionsMu.Unlock()
+	if a.stopping || a.draining {
+		return
+	}
+	a.draining = true
+	a.workers.Add(1)
+	go func() {
+		defer a.workers.Done()
+		defer func() { a.connectionsMu.Lock(); a.draining = false; a.connectionsMu.Unlock() }()
+		for a.ctx.Err() == nil {
+			batch, err := a.Index.Garbage(a.ctx)
+			if err != nil || len(batch) == 0 {
+				return
+			}
+			progress := false
+			for _, blob := range batch {
+				if a.Blobs.Delete(a.ctx, blob) == nil && a.Index.ForgetGarbage(a.ctx, blob) == nil {
+					progress = true
+				}
+			}
+			if !progress {
+				return
+			}
+		}
+	}()
 }

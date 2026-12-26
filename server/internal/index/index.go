@@ -12,6 +12,9 @@ import (
 	_ "modernc.org/sqlite"
 	"strconv"
 	"time"
+
+	"github.com/taunote/tau-sync-server/internal/config"
+	"github.com/taunote/tau-sync-server/internal/store"
 )
 
 var ErrConflict = errors.New("immutable_conflict")
@@ -40,6 +43,11 @@ type Mutation struct {
 	Garbage []string
 }
 type MetadataIndex interface {
+	ConfigureArchives(map[string]config.Archive, store.BlobStore) error
+	ReserveArchiveUpload(context.Context, string, string) error
+	AbandonArchiveUpload(context.Context, string) error
+	ArchiveAccess(context.Context, string, string) (context.Context, error)
+	Archive(context.Context, string, []byte) (any, Mutation, error)
 	Get(context.Context, string, string) (Object, error)
 	List(context.Context, string, string, string, int) ([]Object, string, error)
 	Put(context.Context, string, Object, bool) (Mutation, error)
@@ -52,6 +60,7 @@ type MetadataIndex interface {
 	Close() error
 }
 type SQLiteIndex struct {
+	archives   map[string]*archiveStore
 	db         *sql.DB
 	generation string
 	Now        func() time.Time
@@ -135,8 +144,20 @@ func (i *SQLiteIndex) Put(ctx context.Context, namespace string, object Object, 
 		if old.Hash == object.Hash && old.Size == object.Size {
 			return Mutation{Garbage: []string{object.Blob}}, nil
 		}
-		if immutable {
+		if immutable || i.archives[namespace] != nil && i.archives[namespace].protected(object.Path) {
 			return Mutation{}, ErrConflict
+		}
+	}
+	if archive := i.archives[namespace]; archive != nil {
+		res, err := tx.Exec("DELETE FROM archive_uploads WHERE blob=?", object.Blob)
+		if err != nil {
+			return Mutation{}, err
+		}
+		if n, err := res.RowsAffected(); err != nil || n != 1 {
+			return Mutation{}, ErrArchiveDenied
+		}
+		if err := archive.publish(ctx, tx, object); err != nil {
+			return Mutation{}, err
 		}
 	}
 	now := i.Now().UnixMilli()
@@ -169,6 +190,23 @@ func (i *SQLiteIndex) Delete(ctx context.Context, namespace string, keys []strin
 		return Mutation{}, err
 	}
 	defer tx.Rollback()
+	if archive := i.archives[namespace]; archive != nil {
+		if err := archive.remove(ctx, tx, keys); err != nil {
+			return Mutation{}, err
+		}
+	}
+	result, err := i.deleteObjects(ctx, tx, namespace, keys)
+	if err != nil {
+		return Mutation{}, err
+	}
+	if err = tx.Commit(); err != nil {
+		return Mutation{}, err
+	}
+	return result, nil
+}
+
+func (i *SQLiteIndex) deleteObjects(ctx context.Context, tx *sql.Tx, namespace string, keys []string) (Mutation, error) {
+	var err error
 	result := Mutation{}
 	for _, key := range keys {
 		var blob string
@@ -195,9 +233,6 @@ func (i *SQLiteIndex) Delete(ctx context.Context, namespace string, keys []strin
 		}
 		result.Changed = true
 		result.Garbage = append(result.Garbage, blob)
-	}
-	if err = tx.Commit(); err != nil {
-		return Mutation{}, err
 	}
 	return result, nil
 }
@@ -290,7 +325,11 @@ func (i *SQLiteIndex) Prune(ctx context.Context, before time.Time) error {
 	return tx.Commit()
 }
 func (i *SQLiteIndex) Garbage(ctx context.Context) ([]string, error) {
-	rows, err := i.db.QueryContext(ctx, "SELECT blob FROM garbage LIMIT 256")
+	query := "SELECT blob FROM garbage LIMIT 256"
+	if len(i.archives) > 0 {
+		query = "SELECT blob FROM garbage WHERE NOT EXISTS (SELECT 1 FROM objects WHERE objects.blob=garbage.blob) LIMIT 256"
+	}
+	rows, err := i.db.QueryContext(ctx, query)
 	if err != nil {
 		return nil, err
 	}

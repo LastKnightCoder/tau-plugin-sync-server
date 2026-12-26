@@ -60,6 +60,34 @@ export class SyncServerProvider implements SyncProvider {
     private readonly fetcher: typeof globalThis.fetch,
     private readonly websocket: PluginWebSocket
   ) {}
+  private controlled = false;
+  async archive(input: unknown): Promise<unknown> {
+    if (!input || typeof input !== "object") throw new Error("REPLICA_ARCHIVE_INVALID");
+    const command = Reflect.get(input, "command");
+    const probe = command === "capability";
+    if (!probe && !this.controlled) throw new Error("REPLICA_ARCHIVE_INVALID");
+    const response = await this.request(
+      "v1/archive",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(input),
+      },
+      probe ? 30000 : 120000
+    );
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      if (probe && [404, 405, 501].includes(response.status)) return { archive: 0 };
+      if (command === "collect" && response.status === 403)
+        throw new Error("REPLICA_DELETE_FORBIDDEN");
+      throw new Error(`SYNC_HTTP_${response.status}`);
+    }
+    const result = await this.json<unknown>(response);
+    if (probe)
+      this.controlled =
+        !!result && typeof result === "object" && Reflect.get(result, "archive") === 1;
+    return result;
+  }
   private url(path: string): URL {
     return new URL(path, this.config.url);
   }
@@ -71,6 +99,7 @@ export class SyncServerProvider implements SyncProvider {
     const headers = new Headers(init.headers);
     headers.set("Authorization", `Bearer ${this.config.token}`);
     headers.set("X-Tau-Namespace", this.config.namespace);
+    if (this.controlled) headers.set("X-Tau-Archive", "1");
     try {
       return await this.fetcher(this.url(path), {
         ...init,
@@ -293,7 +322,9 @@ export class SyncServerProvider implements SyncProvider {
     }
     return batch;
   }
-  watch(callbacks: SyncWatchCallbacks & { isCurrent?(): boolean; websocket?: PluginWebSocket }): SyncWatchHandle {
+  watch(
+    callbacks: SyncWatchCallbacks & { isCurrent?(): boolean; websocket?: PluginWebSocket }
+  ): SyncWatchHandle {
     let stopped = false,
       attempt = 0,
       controller: AbortController | undefined;
@@ -325,7 +356,9 @@ export class SyncServerProvider implements SyncProvider {
       try {
         const url = this.url("v1/ws");
         url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-        const current = (callbacks.websocket ?? this.websocket).connect(url.href, [], { signal: scope.signal });
+        const current = (callbacks.websocket ?? this.websocket).connect(url.href, [], {
+          signal: scope.signal,
+        });
         const released = new Promise<void>(resolve =>
           current.addEventListener("close", () => resolve(), { once: true })
         );
