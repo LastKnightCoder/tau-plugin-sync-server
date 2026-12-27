@@ -84,6 +84,83 @@ afterAll(async () => {
 const provider = (namespace = "default") =>
   createSyncServerProvider({ url, token, namespace }, fetch, network);
 
+const capability = {
+  command: "capability",
+  root: "tau-replica-v1/" + "a".repeat(64) + "/",
+  auto: 1,
+};
+
+it("同一服务只向参与协商的新版客户端开放合并检查，未接管时不允许使用", async () => {
+  const client = provider();
+  const legacy = await client.archive(capability);
+  expect(legacy).toMatchObject({ archive: 0, automatic: true });
+  expect(legacy).not.toHaveProperty("roundCheck");
+  const current = await client.archive({ ...capability, roundCheck: 1 });
+  expect(current).toMatchObject({ archive: 0, automatic: true, roundCheck: 1 });
+  client.bindArchiveDevice(randomBytes(32).toString("hex"));
+  await expect(client.archive({ command: "check" })).rejects.toThrow("REPLICA_ARCHIVE_INVALID");
+});
+
+it("旧服务仍收到原格式的能力请求，服务端返回的同名字段不能代替三方协商", async () => {
+  const client = createSyncServerProvider(
+    { url, token },
+    async (_, init) => {
+      const request = JSON.parse(String(init?.body));
+      if (Object.keys(request).some(key => !["root", "command"].includes(key)))
+        return new Response(null, { status: 409 });
+      return Response.json({ automatic: true, archive: 1, roundCheck: 1, target: "a".repeat(64) });
+    },
+    network
+  );
+  const reply = await client.archive({ ...capability, roundCheck: 1 });
+  expect(reply).toMatchObject({ archive: 1 });
+  expect(reply).not.toHaveProperty("roundCheck");
+});
+
+it("合并检查保留身份和网络错误，服务回滚时才退回原接口", async () => {
+  const device = randomBytes(32).toString("hex");
+  const target = "b".repeat(64);
+  let response: () => Response = () => Response.json({ active: true });
+  const client = createSyncServerProvider(
+    { url, token },
+    async (_, init) => {
+      const { command } = JSON.parse(String(init?.body));
+      if (command === "capability")
+        return Response.json({ automatic: true, archive: 1, target, syncCheck: 1 });
+      if (new Headers(init?.headers).get("X-Tau-Device") !== device)
+        return new Response(null, { status: 403 });
+      if (command === "status") return Response.json({ active: true });
+      return response();
+    },
+    network
+  );
+  await client.archive({ ...capability, roundCheck: 1 });
+  client.bindArchiveDevice(device);
+  const check = () => client.archive({ command: "check", target, actor: "desk", cursor: "old" });
+  await expect(check()).rejects.toThrow("REPLICA_ARCHIVE_INVALID");
+  for (const retired of ["true", 1, null]) {
+    response = () => Response.json({
+      active: true,
+      retired,
+      head: { target },
+      batch: { cursor: "new", changes: [] },
+    });
+    await expect(check()).rejects.toThrow("REPLICA_ARCHIVE_INVALID");
+  }
+  response = () => Response.json({ active: true, head: {}, batch: { cursor: "new", changes: [{}] } });
+  await expect(check()).rejects.toThrow("SYNC_CHANGES_INVALID");
+  for (const status of [401, 403, 503]) {
+    response = () => new Response(null, { status });
+    await expect(check()).rejects.toThrow(
+      status === 403 ? "REPLICA_ARCHIVE_DEVICE_UNREGISTERED" : `SYNC_HTTP_${status}`
+    );
+  }
+  response = () => new Response(null, { status: 409 });
+  expect(await check()).toEqual({ unsupported: true });
+  expect(await client.archive({ command: "status", target, root: capability.root, actor: "desk" }))
+    .toEqual({ active: true });
+});
+
 it("本轮证明绑定挑战、对象名和完整字节，旧服务的 ETag 不充当证明", async () => {
   const client = provider();
   const name = "proof/资料.bin";

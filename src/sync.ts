@@ -63,6 +63,7 @@ export class SyncServerProvider implements SyncProvider {
   ) {}
   private controlled = false;
   private automatic = false;
+  private roundCheck = false;
   #device?: string;
   bindArchiveDevice(credential: string) {
     if (!this.automatic || !/^[0-9a-f]{64}$/.test(credential))
@@ -74,6 +75,9 @@ export class SyncServerProvider implements SyncProvider {
     const command = Reflect.get(input, "command");
     const probe = command === "capability";
     const negotiate = probe && Reflect.get(input, "auto") === 1;
+    const check = command === "check";
+    if (check && (!this.roundCheck || !this.#device || !this.controlled))
+      throw new Error("REPLICA_ARCHIVE_INVALID");
     const upgrade = command === "status" || command === "enroll";
     const joining = command === "joining";
     if (
@@ -117,7 +121,11 @@ export class SyncServerProvider implements SyncProvider {
     if (!response.ok) {
       await response.body?.cancel().catch(() => undefined);
       if (probe && [404, 405, 501].includes(response.status)) return { archive: 0 };
-      if (command === "status" && response.status === 403)
+      if (check && [404, 405, 409, 501].includes(response.status)) {
+        this.roundCheck = false;
+        return { unsupported: true };
+      }
+      if ((command === "status" || check) && response.status === 403)
         throw new Error("REPLICA_ARCHIVE_DEVICE_UNREGISTERED");
       if (command === "collect" && response.status === 403)
         throw new Error("REPLICA_DELETE_FORBIDDEN");
@@ -132,6 +140,10 @@ export class SyncServerProvider implements SyncProvider {
         Reflect.get(result, "automatic") === true;
       this.controlled =
         !!result && typeof result === "object" && Reflect.get(result, "archive") === 1;
+      this.roundCheck =
+        this.automatic &&
+        Reflect.get(input, "roundCheck") === 1 &&
+        Reflect.get(result as object, "syncCheck") === 1;
     } else if (
       upgrade &&
       result &&
@@ -139,11 +151,27 @@ export class SyncServerProvider implements SyncProvider {
       Reflect.get(result, "active") === true
     )
       this.controlled = true;
-    if (probe && this.automatic)
-      return {
-        ...(result as object),
-        deviceScope: JSON.stringify([this.config.url, this.config.namespace]),
-      };
+    if (probe && this.automatic) {
+      const reply: Record<string, unknown> = { ...(result as object) };
+      // Older plugins forward the service capability unchanged. Only advertise our own handshake.
+      delete reply.syncCheck;
+      delete reply.roundCheck;
+      if (this.roundCheck) reply.roundCheck = 1;
+      reply.deviceScope = JSON.stringify([this.config.url, this.config.namespace]);
+      return reply;
+    }
+    if (check) {
+      if (!result || typeof result !== "object" || Reflect.get(result, "active") !== true)
+        throw new Error("REPLICA_ARCHIVE_INVALID");
+      const retired = Reflect.get(result, "retired");
+      if (retired !== undefined && typeof retired !== "boolean")
+        throw new Error("REPLICA_ARCHIVE_INVALID");
+      if (retired) return { active: true, retired: true };
+      const head = Reflect.get(result, "head");
+      if (!head || typeof head !== "object" || Array.isArray(head))
+        throw new Error("REPLICA_ARCHIVE_INVALID");
+      return { active: true, head, batch: this.changes(Reflect.get(result, "batch")) };
+    }
     return result;
   }
   private url(path: string): URL {
@@ -360,7 +388,9 @@ export class SyncServerProvider implements SyncProvider {
       throw new Error("SYNC_CURSOR_INVALID");
     const search = new URLSearchParams({ limit: "256", ...(cursor ? { cursor } : {}) });
     const response = await this.checked(`v1/changes?${search}`);
-    const batch = await this.json<SyncChangeBatch>(response);
+    return this.changes(await this.json<SyncChangeBatch>(response));
+  }
+  private changes(batch: SyncChangeBatch): SyncChangeBatch {
     if (
       !batch ||
       typeof batch.cursor !== "string" ||

@@ -269,6 +269,11 @@ func (i *SQLiteIndex) Changes(ctx context.Context, namespace, value string, limi
 		return Batch{}, err
 	}
 	defer tx.Rollback()
+	return i.changes(ctx, tx, namespace, value, limit)
+}
+
+func (i *SQLiteIndex) changes(ctx context.Context, tx *sql.Tx, namespace, value string, limit int) (Batch, error) {
+	var err error
 	var high, floor int64
 	if err = tx.QueryRowContext(ctx, "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='changes'),0)").Scan(&high); err != nil {
 		return Batch{}, err

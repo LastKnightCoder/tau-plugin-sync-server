@@ -37,6 +37,9 @@ HTTP 请求携带 `Authorization: Bearer <token>` 和 `X-Tau-Namespace: <namespa
 客户端用原授权头和 `X-Tau-Automatic: 1` 向 `POST /v1/archive` 发送 JSON 命令。`capability` 按库根返回是否支持自动登记、目标身份和接管状态。没有接口或不支持时继续普通同步。支持时，插件在当前会话使用宿主保存的独立凭据，通过 `X-Tau-Device` 传递。凭据不得进入 URL、配对码或日志。
 
 - `joining` 暂缓普通资料库切换，`status` 核实当前设备，`enroll` 将本机凭据绑定到已发布的设备进度。服务依据云端原件重算未移除的成员。只有原件和成员都已核实才切换。切换后写入需复核设备，已保护的对象不能直接覆盖或批删。
+- `check` 只用于已接管的自动空间。客户端向插件的 `capability` 传入 `auto: 1` 和 `roundCheck: 1`。插件仍只发送原有的 `command` 和 `root`，仅在服务返回 `syncCheck: 1` 后向客户端确认 `roundCheck: 1`。仅透传服务回包的旧插件不会启用此操作。
+- `check` 请求携带与 `status` 相同的 `target` 和 `actor`、与 `read` 相同的 `scope` 及非空 `cursor`。服务在同一时点核实设备并返回 `{active: true, head, batch}`。`head` 为正式起点视图，`batch` 沿用 `GET /v1/changes` 的游标和分页规则，上限 256 条。退役返回 `{active: true, retired: true}`，未获授权返回 403，两者都不返回目录或归档。错误游标返回 400，已过期游标按原规则标记 `resetRequired`。
+- 完整空页可在本轮复用归档头，单页新增沿用原目录校验。分页、删除和重置按原游标重新核对。服务回滚后若不识别命令，插件停止本会话的合并检查，客户端沿用原接口重新核验。身份错误、异常回包和请求超时不能作为无变化的证据。归档写入和回收仍需独立核验。
 - `read` 读取正式起点与进行中的任务，`register` 登记新配对设备，`stage` 保留待上传事件引用的字段。成员变化撤销尚未提交的任务。
 - `claim` 领取一轮任务。`commit` 核对当前任务、成员、边界和恢复依赖，通过后发布新根。`collect` 根据正式根和未归档事件计算可移除的对象，命令不接受删除清单。
 - Worker 返回 HTTP 202 和 `pending: true` 时，插件重复原命令。只有重新读取正式状态才能确认发布。逻辑回收在索引事务内完成，物理删除等待现有读写租约结束并由 alarm 重试。

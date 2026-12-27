@@ -177,10 +177,10 @@ export class Archive {
     if (this.trace) this.trace.head = state?.head;
     if (r.command === "capability")
       return access.automatic
-        ? { archive: state ? 1 : 0, automatic: true, target: this.target }
+        ? { archive: state ? 1 : 0, automatic: true, target: this.target, syncCheck: 1 }
         : { archive: 0 };
     allow(access.automatic);
-    if (["joining", "enroll", "status"].includes(String(r.command)))
+    if (["joining", "enroll", "status", "check"].includes(String(r.command)))
       allow(r.target === this.target);
     if (r.command === "joining") {
       this.sql.exec("DELETE FROM archive_joining WHERE expires<=?", Date.now());
@@ -192,20 +192,30 @@ export class Archive {
         );
       return { accepted: !state };
     }
-    if (r.command === "status" || r.command === "enroll") {
+    if (r.command === "status" || r.command === "enroll" || r.command === "check") {
       allow(hash(access.device) && actor(r.actor));
       if (state) {
         const issuer = state.credentials[access.device];
         if (
-          r.command === "status" &&
+          r.command !== "enroll" &&
           state.retired.includes(r.actor) &&
           (!issuer || issuer === r.actor)
         )
           return { active: true, retired: true };
         allow(issuer === r.actor && state.head.members.includes(issuer));
+        if (r.command === "check") {
+          // No await between membership, head and cursor reads in this Durable Object.
+          if (typeof r.cursor !== "string" || !r.cursor)
+            throw new ProtocolError(400, "invalid_cursor");
+          const head = command(this, state, { ...r, command: "read" }, access);
+          const batch = this.db.changes(this.ns, r.cursor, 256);
+          if ("error" in batch) throw new ProtocolError(400, batch.error);
+          return { active: true, head, batch };
+        }
         return { active: true, accepted: true };
       }
       if (r.command === "status") return { active: false };
+      allow(r.command === "enroll");
       try {
         return await this.enroll(r, access.device);
       } catch (error) {

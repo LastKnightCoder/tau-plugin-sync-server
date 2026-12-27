@@ -71,6 +71,58 @@ async function socket(namespace = "default", credential = token, header?: string
 
 archiveContracts(() => app);
 
+describe("combined realtime checks in workerd", () => {
+  it("returns the same archive and paged changes as separate reads, including prune resets", async () => {
+    const { lib, owner, claim } = await activated(app, "check");
+    const { target, syncCheck } = await lib.request({ command: "capability", root: lib.root });
+    expect(syncCheck).toBe(1);
+    const check = async (cursor: string) => {
+      const reply = await lib.request(
+        { command: "check", scope: lib.scope, target, actor: "desk", cursor },
+        owner
+      );
+      const page = await changes(cursor);
+      expect(reply).toEqual({ active: true, head: await lib.read(), batch: page });
+      return page;
+    };
+    const { cursor } = await changes();
+    await check(cursor);
+    // The archive head can change without an object write.
+    await lib.request({ command: "claim", scope: lib.scope, task: claim("desk") }, owner);
+    expect((await check(cursor)).changes).toEqual([]);
+    await app.sql(
+      `WITH RECURSIVE rows(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM rows WHERE i<257)
+       INSERT INTO changes(namespace,key,type,created)
+       SELECT 'default','item/'||i,'put',? FROM rows`,
+      Date.now()
+    );
+    const first = await check(cursor);
+    expect(first.hasMore).toBe(true);
+    expect((await check(first.cursor)).changes).toEqual([{ path: "item/257", type: "put" }]);
+    await app.sql("UPDATE changes SET created=0");
+    expect((await check(cursor)).resetRequired).toBe(true);
+  });
+
+  it("never releases a head or cursor for mismatched or retired devices", async () => {
+    const { lib, owner, phone } = await activated(app, "check-auth");
+    const { target } = await lib.capability();
+    const { cursor } = await changes();
+    const request = { command: "check", scope: lib.scope, target, actor: "phone", cursor };
+    const denied = async (device?: string, fields = {}, code: number | "reject" = 403) => {
+      const reply = await lib.request({ ...request, ...fields }, device, code);
+      expect(reply).toEqual({ error: expect.any(String) });
+    };
+    await denied();
+    await denied(owner);
+    await denied(phone, { target: hash("elsewhere") });
+    await denied(phone, { scope: { ...lib.scope, checkpoint: "other" } }, "reject");
+    await denied(phone, { cursor: (await changes(undefined, "other", otherToken)).cursor }, 400);
+    await lib.retire("desk", "phone", owner);
+    expect(await lib.request(request, phone)).toEqual({ active: true, retired: true });
+    await denied(owner);
+  });
+});
+
 describe("HTTP byte-object and scope contracts in workerd", () => {
   it("authorizes both token forms and keeps namespaces isolated", async () => {
     expect((await put("same", "private")).status).toBe(200);

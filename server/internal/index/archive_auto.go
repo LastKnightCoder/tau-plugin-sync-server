@@ -117,7 +117,7 @@ func (i *SQLiteIndex) automatic(ctx context.Context, tx *sql.Tx, ns string, r ar
 		return nil, nil, err
 	}
 	target := i.archiveTarget(ns, root)
-	if (r.Command == "enroll" || r.Command == "status" || r.Command == "joining") && r.Target != target {
+	if (r.Command == "enroll" || r.Command == "status" || r.Command == "joining" || r.Command == "check") && r.Target != target {
 		return nil, nil, ErrArchiveDenied
 	}
 	if r.Command == "capability" {
@@ -125,7 +125,7 @@ func (i *SQLiteIndex) automatic(ctx context.Context, tx *sql.Tx, ns string, r ar
 		if active {
 			version = 1
 		}
-		return nil, map[string]any{"archive": version, "automatic": true, "target": target}, nil
+		return nil, map[string]any{"archive": version, "automatic": true, "target": target, "syncCheck": 1}, nil
 	}
 	if r.Command == "joining" {
 		// Pairing starts before the new actor can publish a watermark. A cancelled
@@ -154,11 +154,10 @@ func (i *SQLiteIndex) automatic(ctx context.Context, tx *sql.Tx, ns string, r ar
 			if err = s.refreshJoins(tx, l, i.Now()); err != nil {
 				return nil, nil, err
 			}
-			issuer := l.Credentials[credential]
-			if r.Command == "status" && l.Retired[r.Actor] && (issuer == "" || issuer == r.Actor) {
+			if r.Command == "status" && l.retiredDevice(credential, r.Actor) {
 				return nil, map[string]bool{"active": true, "retired": true}, nil
 			}
-			if !l.member(issuer) || r.Actor != issuer {
+			if !l.activeDevice(credential, r.Actor) {
 				return nil, nil, ErrArchiveDenied
 			}
 			if r.Command == "status" {
@@ -179,6 +178,15 @@ func (i *SQLiteIndex) automatic(ctx context.Context, tx *sql.Tx, ns string, r ar
 	}
 	reply, err := s.enroll(ctx, tx, credential, r, target, i.Now().UnixMilli())
 	return nil, reply, err
+}
+
+func (l *archiveLedger) retiredDevice(credential, actor string) bool {
+	issuer := l.Credentials[credential]
+	return l.Retired[actor] && (issuer == "" || issuer == actor)
+}
+
+func (l *archiveLedger) activeDevice(credential, actor string) bool {
+	return actor != "" && l.Credentials[credential] == actor && l.member(actor)
 }
 
 func (s *archiveStore) enroll(ctx context.Context, tx *sql.Tx, credential string, r archiveRequest, target string, now int64) (enrollmentReply, error) {

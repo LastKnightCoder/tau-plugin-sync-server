@@ -646,6 +646,8 @@ func (a *API) archive(w http.ResponseWriter, r *http.Request, ns string) {
 			a.fail(w, 403, "archive_forbidden")
 		case errors.Is(err, metadata.ErrArchiveInvalid):
 			a.fail(w, 409, "archive_invalid")
+		case errors.Is(err, metadata.ErrCursor):
+			a.fail(w, 400, "invalid_cursor")
 		default:
 			a.fail(w, 503, "archive_unavailable")
 		}

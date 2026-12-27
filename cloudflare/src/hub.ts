@@ -138,6 +138,8 @@ export class SyncHub extends DurableObject<Env> {
     return this.ctx.storage.sql.exec("SELECT 1 AS ready").one().ready === 1;
   }
   async archive(namespace: string, body: unknown, access: Access) {
+    const check = record(body) && body.command === "check";
+    if (check) this.metadata.prune(Date.now() - this.config.retentionMs);
     try {
       const reply = await archiveRequest(this.metadata, this.env.BLOBS, namespace, body, access);
       // A root upload is provisional until the final commit transaction succeeds.
@@ -147,7 +149,7 @@ export class SyncHub extends DurableObject<Env> {
       return reply;
     } finally {
       // Even a single-batch repair response or a failed R2 read can leave a resumable scan.
-      if (record(body) && (body.command === "collect" || body.command === "enroll" || body.command === "commit"))
+      if (check || (record(body) && (body.command === "collect" || body.command === "enroll" || body.command === "commit")))
         await this.schedule();
     }
   }

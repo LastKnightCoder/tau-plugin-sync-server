@@ -18,6 +18,7 @@ type archiveRequest struct {
 	SchemaHistory string                   `json:"schemaHistory"`
 	Digest        string                   `json:"digest"`
 	Command       string                   `json:"command"`
+	Cursor        string                   `json:"cursor"`
 	Scope         config.ArchiveScope      `json:"scope"`
 	Pin           *struct {
 		Target string `json:"target"`
@@ -346,7 +347,7 @@ func (i *SQLiteIndex) Archive(ctx context.Context, ns string, raw []byte) (any, 
 	}
 	var l *archiveLedger
 	var issuer string
-	if s.automatic && r.Command == "read" {
+	if s.automatic && (r.Command == "read" || r.Command == "check") {
 		l, err = s.load(ctx, tx)
 	} else {
 		l, issuer, err = s.authorized(ctx, tx)
@@ -370,6 +371,18 @@ func (i *SQLiteIndex) Archive(ctx context.Context, ns string, raw []byte) (any, 
 	if err = s.refreshJoins(tx, l, now); err != nil {
 		return nil, Mutation{}, err
 	}
+	if r.Command == "check" {
+		credential := automaticCredential(ctx)
+		if !s.automatic || credential == "" {
+			return nil, Mutation{}, ErrArchiveDenied
+		}
+		if l.retiredDevice(credential, r.Actor) {
+			return map[string]bool{"active": true, "retired": true}, Mutation{}, nil
+		}
+		if !l.activeDevice(credential, r.Actor) {
+			return nil, Mutation{}, ErrArchiveDenied
+		}
+	}
 	if r.Command == "register" {
 		if err = s.register(tx, l, s.credential(ctx), issuer, r, now); err != nil {
 			return nil, Mutation{}, err
@@ -383,7 +396,7 @@ func (i *SQLiteIndex) Archive(ctx context.Context, ns string, raw []byte) (any, 
 	var result any = struct{}{}
 	var mutation Mutation
 	switch {
-	case r.Command == "read" || r.Command == "register":
+	case r.Command == "read" || r.Command == "register" || r.Command == "check":
 		view := l.Head
 		view.ArchiveScope = r.Scope
 		view.Objects = true
@@ -393,6 +406,16 @@ func (i *SQLiteIndex) Archive(ctx context.Context, ns string, raw []byte) (any, 
 			view.Blocked = true
 		}
 		result = view
+		if r.Command == "check" {
+			if r.Cursor == "" {
+				return nil, Mutation{}, ErrCursor
+			}
+			batch, err := i.changes(ctx, tx, ns, r.Cursor, 256)
+			if err != nil {
+				return nil, Mutation{}, err
+			}
+			result = map[string]any{"active": true, "head": view, "batch": batch}
+		}
 	case !l.member(issuer):
 		err = ErrArchiveDenied
 	case r.Command == "ack":
