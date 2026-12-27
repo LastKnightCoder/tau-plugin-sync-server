@@ -513,6 +513,19 @@ describe("hibernatable WebSocket contracts", () => {
     const attachments = await app.control({ action: "attachments" });
     expect(JSON.stringify(attachments)).not.toContain(token);
   });
+  it("keeps rollup staging writes in the feed and wakes subscribers on publication", async () => {
+    const peer = await socket();
+    const { cursor } = await changes();
+    const root = `tau-replica-v1/${hash("library")}/data/epoch-1/rollups/`;
+    const staged = [root + "parts/" + hash("page") + ".bin", root + "frame-index/" + hash("index") + ".bin"];
+    for (const key of staged) expect((await put(key)).status).toBe(200);
+    expect((await changes(cursor)).changes.map(change => change.path)).toEqual(staged);
+    expect(peer.messages.some(message => message.type === "change")).toBe(false);
+
+    const manifest = root + "manifests/" + hash("manifest") + ".json";
+    expect((await put(manifest)).status).toBe(200);
+    await vi.waitFor(() => expect(peer.messages.at(-1)).toEqual({ type: "change" }));
+  });
   it("restores authenticated namespace subscriptions across real hibernation eviction", async () => {
     const a = await socket();
     await app.mf.unsafeEvictDurableObject("tau-tests", "TestHub", {

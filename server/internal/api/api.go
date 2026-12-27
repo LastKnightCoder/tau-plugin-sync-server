@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,6 +26,9 @@ import (
 	"github.com/taunote/tau-sync-server/internal/observability"
 	"github.com/taunote/tau-sync-server/internal/store"
 )
+
+// Rollup readers discover completed snapshots through the manifest.
+var rollupStagingObject = regexp.MustCompile("^tau-replica-v1/[a-f0-9]{64}/data/epoch-1/rollups/(parts|frame-index)/[a-f0-9]{64}\\.bin$")
 
 type limiterEntry struct {
 	since time.Time
@@ -403,7 +407,7 @@ func (a *API) object(w http.ResponseWriter, r *http.Request, namespace, key stri
 			return
 		}
 		a.Metrics.Uploaded.Add(uint64(value.Size))
-		if mutation.Changed {
+		if mutation.Changed && !rollupStagingObject.MatchString(key) {
 			a.Notify.Publish(namespace, notify.Signal{Seq: mutation.Seq})
 		}
 		writeJSON(w, 200, map[string]bool{"ok": true})

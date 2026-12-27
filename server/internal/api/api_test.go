@@ -206,6 +206,47 @@ func (f *fixture) connect(t *testing.T, token, namespace string) *websocket.Conn
 	}
 	return connection
 }
+func TestRollupStagingWritesStayInFeedAndManifestWakesSubscribers(t *testing.T) {
+	f := setup(t)
+	sub := f.api.Notify.Subscribe("a")
+	defer sub.Close()
+	const token = "private-token-canary"
+	changes := func(cursor string) metadata.Batch {
+		response := f.request(t, "GET", "/v1/changes"+cursor, token, "a", nil)
+		var batch metadata.Batch
+		if err := json.NewDecoder(response.Body).Decode(&batch); err != nil {
+			t.Fatal(err)
+		}
+		return batch
+	}
+	cursor := changes("").Cursor
+	root := "tau-replica-v1/" + strings.Repeat("a", 64) + "/data/epoch-1/rollups/"
+	put := func(key string) {
+		if response := f.request(t, "PUT", "/v1/objects/"+root+key, token, "a", []byte(key)); response.StatusCode != 200 {
+			t.Fatalf("put %s: %d", key, response.StatusCode)
+		}
+	}
+	part := "parts/" + strings.Repeat("b", 64) + ".bin"
+	index := "frame-index/" + strings.Repeat("c", 64) + ".bin"
+	put(part)
+	put(index)
+	batch := changes("?cursor=" + cursor)
+	if len(batch.Changes) != 2 || batch.Changes[0].Path != root+part || batch.Changes[1].Path != root+index {
+		t.Fatalf("missing staging writes: %v", batch.Changes)
+	}
+	select {
+	case <-sub.Events:
+		t.Fatal("staging writes woke subscribers")
+	default:
+	}
+	put("manifests/" + strings.Repeat("d", 64) + ".json")
+	select {
+	case <-sub.Events:
+	default:
+		t.Fatal("manifest did not wake subscribers")
+	}
+}
+
 func TestAuthenticatedPushCRUDAndLogsNeverExposeCredentialsOrContent(t *testing.T) {
 	f := setup(t)
 	connection := f.connect(t, "private-token-canary", "a")

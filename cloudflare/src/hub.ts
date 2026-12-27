@@ -9,6 +9,9 @@ import { Metadata } from "./metadata";
 import { ProtocolError, failure, log, record } from "./protocol";
 
 const changeIntervalMs = 200;
+// Rollup readers discover completed snapshots through the manifest.
+const rollupStagingObject =
+  /^tau-replica-v1\/[a-f0-9]{64}\/data\/epoch-1\/rollups\/(parts|frame-index)\/[a-f0-9]{64}\.bin$/;
 
 interface Attachment {
   authenticated: boolean;
@@ -171,7 +174,7 @@ export class SyncHub extends DurableObject<Env> {
         return { conflict: false, status: 409 };
       throw error;
     }
-    if (result.changed) this.broadcast(namespace);
+    if (result.changed && !rollupStagingObject.test(key)) this.broadcast(namespace);
     await this.schedule();
     return result;
   }
