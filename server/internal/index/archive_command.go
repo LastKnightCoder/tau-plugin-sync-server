@@ -7,6 +7,7 @@ import (
 	"maps"
 	"reflect"
 	"slices"
+	"time"
 
 	"github.com/taunote/tau-sync-server/internal/config"
 )
@@ -64,7 +65,66 @@ func (l *archiveLedger) admissible(actor string, n int64) bool {
 	return n > floor.sequence(actor) && (!last.Settled || n > last.Applied.sequence(actor))
 }
 
-func (s *archiveStore) register(tx *sql.Tx, l *archiveLedger, digest, issuer string, r archiveRequest) error {
+const archiveJoinLease = 15 * time.Minute
+
+// A pre-upgrade join has no trustworthy start time. Give it a full lease.
+// Never drop the credential binding: a retry must prove the same actor and current root.
+func (s *archiveStore) refreshJoins(tx *sql.Tx, l *archiveLedger, now time.Time) error {
+	changed := l.JoinExpires == nil
+	if changed {
+		l.JoinExpires = map[string]int64{}
+		rows, err := tx.Query("SELECT actor FROM archive_holds WHERE namespace=? AND object='join'", s.control())
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var actor string
+			if err = rows.Scan(&actor); err != nil {
+				rows.Close()
+				return err
+			}
+			l.JoinExpires[actor] = now.Add(archiveJoinLease).UnixMilli()
+		}
+		if err = rows.Close(); err != nil {
+			return err
+		}
+		if err = rows.Err(); err != nil {
+			return err
+		}
+	}
+	for actor, expires := range l.JoinExpires {
+		if expires > now.UnixMilli() {
+			continue
+		}
+		delete(l.JoinExpires, actor)
+		changed = true
+		_, reported := l.Reports[actor]
+		if reported || l.Pending[actor] || l.Head.Covered.sequence(actor) > 0 || !l.member(actor) || slices.Contains(s.fixedMembers, actor) {
+			continue
+		}
+		// Acquiring a field hold or writing even a single frame wins over expiry.
+		result, err := tx.Exec(`DELETE FROM archive_holds WHERE namespace=?1 AND actor=?2 AND object='join'
+			AND NOT EXISTS(SELECT 1 FROM archive_tail WHERE namespace=?1 AND actor=?2)
+			AND NOT EXISTS(SELECT 1 FROM archive_holds WHERE namespace=?1 AND actor=?2 AND object<>'join')`, s.control(), actor)
+		if err != nil {
+			return err
+		}
+		if count, err := result.RowsAffected(); err != nil {
+			return err
+		} else if count > 0 {
+			if len(l.Head.Members) <= 1 {
+				return ErrArchiveInvalid
+			}
+			l.changeMembers(slices.DeleteFunc(l.Head.Members, func(a string) bool { return a == actor }))
+		}
+	}
+	if changed {
+		return s.save(tx, l)
+	}
+	return nil
+}
+
+func (s *archiveStore) register(tx *sql.Tx, l *archiveLedger, digest, issuer string, r archiveRequest, now time.Time) error {
 	h := &l.Head
 	if h.Committed == nil && h.Parent != h.Checkpoint {
 		return ErrArchiveInvalid
@@ -87,7 +147,10 @@ func (s *archiveStore) register(tx *sql.Tx, l *archiveLedger, digest, issuer str
 	}
 	if !l.member(r.Actor) {
 		l.changeMembers(append(h.Members, r.Actor))
+	} else if _, temporary := l.JoinExpires[r.Actor]; !temporary {
+		return nil
 	}
+	l.JoinExpires[r.Actor] = now.Add(archiveJoinLease).UnixMilli()
 	if _, err := tx.Exec("INSERT OR IGNORE INTO archive_holds VALUES(?,?,?)", s.control(), r.Actor, "join"); err != nil {
 		return err
 	}
@@ -303,8 +366,12 @@ func (i *SQLiteIndex) Archive(ctx context.Context, ns string, raw []byte) (any, 
 	if !l.sameLibrary(r.Scope) || (r.Command == "claim" || r.Command == "commit") && (r.Task == nil || r.Task.ArchiveScope != r.Scope) {
 		return nil, Mutation{}, ErrArchiveInvalid
 	}
+	now := i.Now()
+	if err = s.refreshJoins(tx, l, now); err != nil {
+		return nil, Mutation{}, err
+	}
 	if r.Command == "register" {
-		if err = s.register(tx, l, s.credential(ctx), issuer, r); err != nil {
+		if err = s.register(tx, l, s.credential(ctx), issuer, r, now); err != nil {
 			return nil, Mutation{}, err
 		}
 	}

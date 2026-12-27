@@ -87,6 +87,54 @@ function changeMembers(l: Ledger, members: string[]) {
   l.head.members = members.sort();
   invalidateTask(l);
 }
+export const archiveJoinLeaseMs = 15 * 60_000;
+
+// Called inside the index transaction. A pre-upgrade join gets a full lease
+// starting at first observation, never inferred from the age of the archive.
+export function refreshJoins(a: Archive, l: Ledger) {
+  const now = Date.now();
+  let changed = !l.joinExpires;
+  if (!l.joinExpires) {
+    const holds = a.sql
+      .exec<{ actor: string }>(
+        "SELECT actor FROM archive_holds WHERE target=? AND object='join'",
+        a.target
+      )
+      .toArray();
+    l.joinExpires = Object.fromEntries(holds.map(row => [row.actor, now + archiveJoinLeaseMs]));
+  }
+  for (const [actor, expires] of Object.entries(l.joinExpires)) {
+    if (expires > now) continue;
+    delete l.joinExpires[actor];
+    changed = true;
+    if (
+      Object.hasOwn(l.reports, actor) ||
+      at(l.head.covered, actor) > 0n ||
+      !l.head.members.includes(actor)
+    )
+      continue;
+    const removed = a.sql.exec(
+      `DELETE FROM archive_holds WHERE target=? AND actor=? AND object='join'
+       AND NOT EXISTS(SELECT 1 FROM archive_tail WHERE target=? AND actor=?)
+       AND NOT EXISTS(SELECT 1 FROM archive_holds WHERE target=? AND actor=? AND object<>'join')`,
+      a.target,
+      actor,
+      a.target,
+      actor,
+      a.target,
+      actor
+    );
+    if (removed.rowsWritten) {
+      valid(l.head.members.length > 1);
+      changeMembers(
+        l,
+        l.head.members.filter(id => id !== actor)
+      );
+    }
+  }
+  if (changed) a.save(l);
+}
+
 function report(a: Archive, l: Ledger, issuer: string, o: StoredObject, p: Peer) {
   allow(p.issuer === issuer);
   const known = Object.hasOwn(l.reports, issuer);
@@ -102,6 +150,7 @@ function report(a: Archive, l: Ledger, issuer: string, o: StoredObject, p: Peer)
       l,
       l.head.members.filter(i => i !== p.actor)
     );
+    if (l.joinExpires) delete l.joinExpires[p.actor];
     l.retired.push(p.actor);
   } else {
     valid(knownFormat(a, l, p) && covers(p.applied, last.applied));
@@ -125,6 +174,7 @@ function report(a: Archive, l: Ledger, issuer: string, o: StoredObject, p: Peer)
       );
     }
   }
+  if (l.joinExpires) delete l.joinExpires[issuer];
   l.reports = { ...l.reports, [issuer]: last };
   a.save(l);
 }
@@ -161,6 +211,7 @@ export async function prepareWrite(a: Archive, o: StoredObject, access: Access) 
   return (old: StoredObject | undefined, identical: boolean) => {
     const l = a.load();
     if (!l) return;
+    refreshJoins(a, l);
     const issuer = member(l, access);
     if (identical) return;
     allow(before);
@@ -263,10 +314,14 @@ export function command(a: Archive, l: Ledger, r: RequestData, access: Access) {
     else {
       allow(!h.members.includes(r.actor) && !Object.values(l.credentials).includes(r.actor));
       l.credentials[access.device] = r.actor;
-      changeMembers(l, [...h.members, r.actor]);
     }
-    a.sql.exec("INSERT OR IGNORE INTO archive_holds VALUES(?,?,'join')", a.target, r.actor);
-    a.save(l);
+    const joining = !h.members.includes(r.actor);
+    if (joining) changeMembers(l, [...h.members, r.actor]);
+    if (joining || (l.joinExpires && Object.hasOwn(l.joinExpires, r.actor))) {
+      l.joinExpires = { ...l.joinExpires, [r.actor]: Date.now() + archiveJoinLeaseMs };
+      a.sql.exec("INSERT OR IGNORE INTO archive_holds VALUES(?,?,'join')", a.target, r.actor);
+      a.save(l);
+    }
   }
   if (r.command === "read" || r.command === "register") {
     const { task, ...base } = h;

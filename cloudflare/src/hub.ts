@@ -182,7 +182,7 @@ export class SyncHub extends DurableObject<Env> {
         const root = library(key);
         if (!root) continue;
         if (!checked.has(root)) {
-          const state = new Archive(this.metadata, this.env.BLOBS, namespace, root).load();
+          const state = new Archive(this.metadata, this.env.BLOBS, namespace, root).current();
           if (state) member(state, access);
           checked.set(root, !!state);
         }

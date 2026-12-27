@@ -96,6 +96,7 @@ func (s *archiveStore) report(ctx context.Context, tx *sql.Tx, l *archiveLedger,
 			return err
 		}
 		l.changeMembers(slices.DeleteFunc(l.Head.Members, func(a string) bool { return a == p.Actor }))
+		delete(l.JoinExpires, p.Actor)
 		l.Retired[p.Actor] = true
 	} else {
 		if !p.Applied.covers(last.Applied) {
@@ -131,6 +132,7 @@ func (s *archiveStore) report(ctx context.Context, tx *sql.Tx, l *archiveLedger,
 			}
 		}
 	}
+	delete(l.JoinExpires, actor)
 	l.Reports[actor] = last
 	return s.save(tx, l)
 }

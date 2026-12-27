@@ -4,6 +4,7 @@ import {
   archiveObject,
   at,
   count,
+  covers,
   fieldObject,
   oldObject,
   same,
@@ -51,7 +52,9 @@ export async function collect(a: Archive, r: RequestData, access: Access) {
     const { live, frames, clock } = closure(scan, committed.task, h.parent);
     valid(clock === l.clock && same(h.covered, committed.task.candidate));
     for (const [name, hash] of Object.entries(l.witnesses)) scan.get(name, hash, live);
-    const reports = new Set<string>();
+    const reports = new Map<string, bigint>(),
+      highest = new Map<string, bigint>(),
+      seen = new Set<string>();
     let retained = 0;
     for (const o of scan.files(a.data + "events/")) {
       const event = scan.summary<EventInfo>(o);
@@ -84,17 +87,31 @@ export async function collect(a: Archive, r: RequestData, access: Access) {
     );
     for (const o of scan.files(a.root + "peers/")) {
       const p = scan.summary<Peer>(o);
+      const identity = p.issuer + "#" + p.sequence;
+      valid(!seen.has(identity));
+      seen.add(identity);
       if (p.kind === "retirement") {
         live.add(o.key);
         continue;
       }
       const last = l.reports[p.issuer];
-      valid(last && count(p.sequence) <= count(last.sequence) && knownFormat(a, l, p));
+      const sequence = count(p.sequence);
+      valid(
+        last &&
+          sequence <= count(last.sequence) &&
+          sameLibrary(h, p) &&
+          knownFormat(a, l, p) &&
+          covers(last.applied, p.applied)
+      );
+      if (sequence > (highest.get(p.issuer) ?? 0n)) highest.set(p.issuer, sequence);
       if (last.watermark === o.hash) {
-        live.add(o.key);
-        reports.add(p.issuer);
+        valid(last.settled === p.settled && same(last.applied, p.applied));
+        reports.set(p.issuer, sequence);
       }
+      // A retired device cannot replace an unsettled watermark after removal.
+      if (last.watermark === o.hash || !last.settled) live.add(o.key);
     }
+    for (const [id, sequence] of highest) valid(reports.get(id) === sequence);
     valid(h.members.every(id => reports.has(id)));
     let bytes = 0,
       deleted = 0;

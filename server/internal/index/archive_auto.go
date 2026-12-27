@@ -7,7 +7,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/taunote/tau-sync-server/internal/config"
 )
@@ -81,7 +80,7 @@ func (i *SQLiteIndex) controlledWrite(ctx context.Context, tx *sql.Tx, ns, key s
 		}
 	}
 	l, actor, err := s.authorized(ctx, tx)
-	if err != nil || !l.member(actor) {
+	if err != nil || s.refreshJoins(tx, l, i.Now()) != nil || !l.member(actor) {
 		return nil, ErrArchiveDenied
 	}
 	return s, nil
@@ -132,7 +131,7 @@ func (i *SQLiteIndex) automatic(ctx context.Context, tx *sql.Tx, ns string, r ar
 		// Pairing starts before the new actor can publish a watermark. A cancelled
 		// attempt must not leave a permanent placeholder in the member list.
 		if !active {
-			if _, err = tx.Exec("INSERT INTO archive_joining(scope,expires) VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET expires=max(expires,excluded.expires)", s.control(), i.Now().Add(15*time.Minute).UnixMilli()); err != nil {
+			if _, err = tx.Exec("INSERT INTO archive_joining(scope,expires) VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET expires=max(expires,excluded.expires)", s.control(), i.Now().Add(archiveJoinLease).UnixMilli()); err != nil {
 				return nil, nil, err
 			}
 		}
@@ -150,6 +149,9 @@ func (i *SQLiteIndex) automatic(ctx context.Context, tx *sql.Tx, ns string, r ar
 		if r.Command == "status" || r.Command == "enroll" {
 			l, err := s.load(ctx, tx)
 			if err != nil {
+				return nil, nil, err
+			}
+			if err = s.refreshJoins(tx, l, i.Now()); err != nil {
 				return nil, nil, err
 			}
 			issuer := l.Credentials[credential]

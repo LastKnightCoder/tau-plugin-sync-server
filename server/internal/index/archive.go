@@ -139,6 +139,7 @@ type archiveReport struct {
 	Watermark string
 }
 type archiveLedger struct {
+	JoinExpires map[string]int64
 	Invitations map[string]bool   `json:",omitempty"`
 	Witnesses   map[string]string `json:",omitempty"`
 	History     string            `json:",omitempty"`
@@ -155,6 +156,7 @@ type archiveStore struct {
 	namespace, root, data string
 	blobs                 store.BlobStore
 	credentials           map[string]bool
+	fixedMembers          []string
 	collect               bool
 }
 type archiveCredential struct{}
@@ -243,7 +245,7 @@ func (i *SQLiteIndex) ConfigureArchives(configured map[string]config.Archive, bl
 			return err
 		}
 		target := i.archiveTarget(ns, root)
-		s := &archiveStore{namespace: ns, root: root, data: root + "data/epoch-" + strconv.Itoa(a.Scope.ProtocolEpoch) + "/", blobs: blobs, credentials: map[string]bool{}, collect: a.AllowCollection == nil || *a.AllowCollection}
+		s := &archiveStore{namespace: ns, fixedMembers: a.Members, root: root, data: root + "data/epoch-" + strconv.Itoa(a.Scope.ProtocolEpoch) + "/", blobs: blobs, credentials: map[string]bool{}, collect: a.AllowCollection == nil || *a.AllowCollection}
 		l, err := s.load(context.Background(), tx)
 		if errors.Is(err, sql.ErrNoRows) {
 			var occupied bool

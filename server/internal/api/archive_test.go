@@ -4,15 +4,19 @@ import (
 	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/taunote/tau-sync-server/internal/auth"
 	"github.com/taunote/tau-sync-server/internal/config"
+	"github.com/taunote/tau-sync-server/internal/index"
 )
 
 func TestArchiveInvitationBindsOnceAndRemovalSurvivesReopen(t *testing.T) {
@@ -146,6 +150,58 @@ func TestArchiveInvitationBindsOnceAndRemovalSurvivesReopen(t *testing.T) {
 		t.Fatalf("unexpected members: %v", state.Members)
 	}
 }
+func TestArchiveUpgradePreservesFixedMembersAndGivesLegacyJoinsAFullLease(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "index.db")
+	db, err := index.NewSQLiteIndex(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	now := time.Now()
+	db.Now = func() time.Time { return now }
+	scope := config.ArchiveScope{Source: "source", Epoch: "epoch", Checkpoint: "initial", Profile: strings.Repeat("a", 64), ProtocolEpoch: 1, SchemaRevision: 1}
+	tokens := map[string]string{"desk": testDevice(t), "tablet": testDevice(t), "guest": testDevice(t)}
+	archives := map[string]config.Archive{"a": {Scope: scope, Members: []string{"desk", "tablet"}, Tokens: tokens}}
+	if err = db.ConfigureArchives(archives, nil); err != nil {
+		t.Fatal(err)
+	}
+	command := func(name, actor string) []string {
+		t.Helper()
+		ctx, err := db.ArchiveAccess(t.Context(), "a", tokens[actor])
+		if err != nil {
+			t.Fatal(err)
+		}
+		reply, _, err := db.Archive(ctx, "a", testJSON(t, map[string]any{"command": name, "scope": scope, "actor": actor}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var head struct{ Members []string }
+		if err = json.Unmarshal(testJSON(t, reply), &head); err != nil {
+			t.Fatal(err)
+		}
+		return head.Members
+	}
+	command("register", "guest")
+	// Earlier releases also left a join hold when a configured member retried registration.
+	legacy, err := sql.Open("sqlite", file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer legacy.Close()
+	if _, err = legacy.Exec(`UPDATE archive_ledger SET ledger=json_remove(CAST(ledger AS TEXT),'$.JoinExpires');
+		INSERT INTO archive_holds VALUES('a','tablet','join')`); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Hour)
+	if got := command("read", "desk"); !slices.Equal(got, []string{"desk", "guest", "tablet"}) {
+		t.Fatalf("upgrade dropped an in-progress pairing: %v", got)
+	}
+	now = now.Add(16 * time.Minute)
+	if got := command("read", "desk"); !slices.Equal(got, []string{"desk", "tablet"}) {
+		t.Fatalf("expired lease affected configured membership: %v", got)
+	}
+}
+
 func TestArchiveConfigurationPreservesExistingOrdinaryData(t *testing.T) {
 	f := setup(t)
 	const token = "private-token-canary"

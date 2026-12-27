@@ -3,6 +3,7 @@ package index
 import (
 	"context"
 	"database/sql"
+	"maps"
 	"strings"
 )
 
@@ -84,7 +85,9 @@ func (i *SQLiteIndex) collectArchive(ctx context.Context, tx *sql.Tx, s *archive
 	}
 	var drop, fields []string
 	var tail int
-	current := map[string]bool{}
+	current := map[string]int64{}
+	highest := map[string]int64{}
+	seen := map[string]bool{}
 	err = s.objects(tx, func(name string) error {
 		if live[name] {
 			return nil
@@ -129,16 +132,26 @@ func (i *SQLiteIndex) collectArchive(ctx context.Context, tx *sql.Tx, s *archive
 			if err != nil {
 				return err
 			}
+			identity := p.Issuer + "#" + p.Sequence
+			if seen[identity] {
+				return ErrArchiveInvalid
+			}
+			seen[identity] = true
 			if p.Kind == "retirement" {
 				return nil
 			}
 			last, ok := l.Reports[p.Issuer]
-			if !ok || n > last.Sequence {
+			if !ok || n > last.Sequence || !last.Applied.covers(*p.Applied) {
 				return ErrArchiveInvalid
 			}
+			highest[p.Issuer] = max(highest[p.Issuer], n)
 			if archiveHash(b) == last.Watermark {
-				current[p.Issuer] = true
-			} else {
+				if *p.Settled != last.Settled || !maps.Equal(*p.Applied, last.Applied) {
+					return ErrArchiveInvalid
+				}
+				current[p.Issuer] = n
+			} else if last.Settled {
+				// A retired device cannot replace an unsettled watermark after removal.
 				drop = append(drop, name)
 			}
 		case archiveObject.MatchString(path) || oldObjects.MatchString(data):
@@ -151,8 +164,11 @@ func (i *SQLiteIndex) collectArchive(ctx context.Context, tx *sql.Tx, s *archive
 	if err != nil {
 		return nil, Mutation{}, err
 	}
+	if !maps.Equal(current, highest) {
+		return nil, Mutation{}, ErrArchiveInvalid
+	}
 	for _, actor := range h.Members {
-		if !current[actor] || !l.Reports[actor].Settled {
+		if current[actor] == 0 || !l.Reports[actor].Settled {
 			return nil, Mutation{}, ErrArchiveInvalid
 		}
 	}

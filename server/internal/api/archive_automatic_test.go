@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -82,16 +83,21 @@ func (lib *ordinaryLibrary) put(t *testing.T, key string, value []byte) {
 
 func (lib *ordinaryLibrary) watermark(t *testing.T, actor, name, sequence string) string {
 	t.Helper()
+	raw := lib.watermarkBody(t, actor, name, sequence)
+	digest := testDigest(raw)
+	lib.put(t, lib.root+"peers/"+testDigest([]byte(actor))+"/"+digest+".json", raw)
+	return digest
+}
+
+func (lib *ordinaryLibrary) watermarkBody(t *testing.T, actor, name, sequence string) []byte {
+	t.Helper()
 	scope := lib.scope
-	raw := testJSON(t, map[string]any{
+	return testJSON(t, map[string]any{
 		"format": "tau-replica-peer", "version": 1, "source": scope.Source, "epoch": scope.Epoch,
 		"kind": "watermark", "issuer": actor, "actor": actor, "sequence": sequence, "updatedAt": 1,
 		"name": name, "protocolEpoch": scope.ProtocolEpoch, "schemaRevision": scope.SchemaRevision,
 		"profile": scope.Profile, "checkpoint": scope.Checkpoint, "applied": map[string]string{}, "settled": true,
 	})
-	digest := testDigest(raw)
-	lib.put(t, lib.root+"peers/"+testDigest([]byte(actor))+"/"+digest+".json", raw)
-	return digest
 }
 
 func (lib *ordinaryLibrary) requestWithDevice(t *testing.T, device string, value any) *http.Response {
@@ -374,6 +380,188 @@ func TestAutomaticJoiningOnlyDefersItsOwnRootUntilTheLastAttemptExpires(t *testi
 	var head struct{ Members []string }
 	if result.StatusCode != 200 || json.NewDecoder(result.Body).Decode(&head) != nil || len(head.Members) != 1 || head.Members[0] != "writer" {
 		t.Fatal("transient joining created a member")
+	}
+}
+
+func (lib *ordinaryLibrary) putAs(t *testing.T, device, key string, raw []byte, want int) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPut, lib.server.URL+"/v1/objects/"+lib.root+key, bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+originalBearer)
+	req.Header.Set("X-Tau-Namespace", "a")
+	req.Header.Set("X-Tau-Automatic", "1")
+	req.Header.Set("X-Tau-Device", device)
+	req.Header.Set("If-None-Match", "*")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != want {
+		t.Fatalf("PUT %s got %d, want %d", key, resp.StatusCode, want)
+	}
+}
+
+func TestAutomaticArchiveExpiresOnlyAbandonedRegistrations(t *testing.T) {
+	lib := seedOrdinaryLibrary(t)
+	var elapsed atomic.Int64
+	start := time.Now()
+	lib.api.Index.(*index.SQLiteIndex).Now = func() time.Time { return start.Add(time.Duration(elapsed.Load())) }
+	lib.enroll(t, testDevice(t), "writer", lib.watermark(t, "writer", "writer", "1"), "writer")
+	target, active := lib.capability(t)
+	if !active {
+		t.Fatal("archive did not activate")
+	}
+	type head struct {
+		Members  []string
+		Blocked  bool
+		Revision int64
+	}
+	check := func(blocked bool, members ...string) head {
+		t.Helper()
+		reply := lib.requestWithDevice(t, "", map[string]any{"command": "read", "scope": lib.scope})
+		var state head
+		if reply.StatusCode != 200 || json.NewDecoder(reply.Body).Decode(&state) != nil ||
+			state.Blocked != blocked || !slices.Equal(state.Members, members) {
+			t.Fatalf("archive head %d %+v, want blocked=%t members=%v", reply.StatusCode, state, blocked, members)
+		}
+		return state
+	}
+	register := func(device, actor string, want int) {
+		t.Helper()
+		if got := lib.requestWithDevice(t, device, map[string]any{"command": "register", "actor": actor, "scope": lib.scope}).StatusCode; got != want {
+			t.Fatalf("register %s got %d, want %d", actor, got, want)
+		}
+	}
+	phone := testDevice(t)
+	register(phone, "phone", 200)
+	check(true, "phone", "writer")
+	elapsed.Store(int64(10 * time.Minute))
+	register(phone, "phone", 200)
+	if err := lib.api.Index.ConfigureArchives(nil, lib.api.Blobs); err != nil {
+		t.Fatal(err)
+	}
+	elapsed.Store(int64(16 * time.Minute))
+	check(true, "phone", "writer")
+	elapsed.Store(int64(26 * time.Minute))
+	peer := lib.watermarkBody(t, "phone", "phone", "1")
+	path := "peers/" + testDigest([]byte("phone")) + "/" + testDigest(peer) + ".json"
+	// The very first late request may itself be a write, with no prior read to expire the join.
+	lib.putAs(t, phone, path, peer, 403)
+	check(false, "writer")
+	if got := lib.requestWithDevice(t, phone, map[string]any{"command": "status", "actor": "phone", "root": lib.root, "target": target}).StatusCode; got != 403 {
+		t.Fatalf("expired status returned %d", got)
+	}
+	register(testDevice(t), "phone", 403)
+	register(phone, "other", 403)
+	register(phone, "phone", 200)
+	lib.putAs(t, phone, path, peer, 200)
+	register(phone, "phone", 200)
+	check(false, "phone", "writer")
+
+	staged, written := testDevice(t), testDevice(t)
+	register(staged, "staged", 200)
+	register(written, "written", 200)
+	current := check(true, "phone", "staged", "writer", "written")
+	stage := map[string]any{"command": "stage", "scope": lib.scope, "target": target, "parent": lib.scope.Checkpoint, "revision": current.Revision, "actor": "staged", "sequence": "1", "frame": testDigest([]byte("field upload"))}
+	if code := lib.requestWithDevice(t, staged, stage).StatusCode; code != 200 {
+		t.Fatalf("stage: %d", code)
+	}
+	frame := testJSON(t, map[string]any{"protocol": 1, "source": lib.scope.Source, "epoch": lib.scope.Epoch, "profile": lib.scope.Profile, "id": "written#1", "actor": "written", "sequence": "1", "clock": "1"})
+	lib.putAs(t, written, "data/epoch-1/events/"+testDigest(frame)+".bin", frame, 200)
+	elapsed.Store(int64(42 * time.Minute))
+	check(true, "phone", "staged", "writer", "written")
+}
+
+func TestCollectionKeepsRetiredProgressWithoutSettledSuccessor(t *testing.T) {
+	lib := seedOrdinaryLibrary(t)
+	writer, phone := testDevice(t), testDevice(t)
+	first := lib.watermark(t, "writer", "writer", "1")
+	second := lib.watermark(t, "phone", "phone", "1")
+	lib.enroll(t, writer, "writer", first, "phone", "writer")
+	lib.enroll(t, phone, "phone", second, "phone", "writer")
+	scope := lib.scope
+	frame := testJSON(t, map[string]any{
+		"protocol": 1, "source": scope.Source, "epoch": scope.Epoch, "profile": scope.Profile,
+		"id": "writer#1", "actor": "writer", "sequence": "1", "clock": "10",
+	})
+	lib.putAs(t, writer, "data/epoch-1/events/"+testDigest(frame)+".bin", frame, 200)
+	peerPath := func(actor, digest string) string {
+		return "peers/" + testDigest([]byte(actor)) + "/" + digest + ".json"
+	}
+	for _, reporter := range []struct {
+		actor, device string
+		settled       bool
+	}{{"writer", writer, true}, {"phone", phone, false}} {
+		raw := testJSON(t, map[string]any{
+			"format": "tau-replica-peer", "version": 1, "source": scope.Source, "epoch": scope.Epoch,
+			"kind": "watermark", "actor": reporter.actor, "issuer": reporter.actor, "name": reporter.actor,
+			"sequence": "2", "updatedAt": 2, "settled": reporter.settled, "applied": map[string]string{"writer": "1"},
+			"protocolEpoch": 1, "schemaRevision": 1, "profile": scope.Profile, "checkpoint": scope.Checkpoint,
+		})
+		lib.putAs(t, reporter.device, peerPath(reporter.actor, testDigest(raw)), raw, 200)
+	}
+	retire := testJSON(t, map[string]any{
+		"format": "tau-replica-peer", "version": 1, "source": scope.Source, "epoch": scope.Epoch,
+		"kind": "retirement", "actor": "phone", "issuer": "writer", "sequence": "3", "updatedAt": 3,
+	})
+	lib.putAs(t, writer, peerPath("phone", testDigest(retire)), retire, 200)
+	command := func(input map[string]any) *http.Response {
+		t.Helper()
+		input["scope"] = scope
+		resp := lib.requestWithDevice(t, writer, input)
+		if resp.StatusCode != 200 {
+			t.Fatalf("%s: %d", input["command"], resp.StatusCode)
+		}
+		return resp
+	}
+	var head struct {
+		Target   string
+		Revision int64
+	}
+	if err := json.NewDecoder(command(map[string]any{"command": "read"}).Body).Decode(&head); err != nil {
+		t.Fatal(err)
+	}
+	covered := map[string]string{"writer": "1"}
+	task := map[string]any{
+		"source": scope.Source, "epoch": scope.Epoch, "checkpoint": scope.Checkpoint, "profile": scope.Profile,
+		"schemaRevision": 1, "protocolEpoch": 1, "target": head.Target, "parent": scope.Checkpoint, "members": []string{"writer"},
+		"revision": head.Revision, "covered": map[string]string{}, "candidate": covered, "owner": "writer",
+		"objects": true, "round": "2719b60e-5e0a-4895-98f8-48203ebafbed",
+	}
+	command(map[string]any{"command": "claim", "task": task})
+	// A one-frame v2 archive leaves the payload opaque to the service.
+	store := func(kind string, raw []byte) string {
+		t.Helper()
+		digest := testDigest(raw)
+		lib.putAs(t, writer, "archive-v1/"+kind+"/"+digest+".bin", raw, 200)
+		return digest
+	}
+	directory := func(kind string, items ...string) map[string]any {
+		raw := testJSON(t, map[string]any{"height": 0, "kind": kind, "items": items, "offset": 0})
+		return map[string]any{"height": 0, "count": len(items), "hash": store("directories", raw)}
+	}
+	payload := store("pages", []byte("snapshot"))
+	frames := directory("frames", testDigest(frame))
+	files := directory("files", "directories/"+frames["hash"].(string)+".bin", "pages/"+payload+".bin")
+	root := store("roots", testJSON(t, map[string]any{
+		"format": "tau-replica-archive", "version": 2, "task": task, "covered": covered, "clock": "10",
+		"payload": payload, "frames": frames, "files": files,
+	}))
+	command(map[string]any{"command": "commit", "task": task, "root": root})
+	command(map[string]any{"command": "collect", "target": head.Target, "revision": head.Revision, "root": root})
+	get := func(path string) *http.Response {
+		return lib.request(t, "GET", "/v1/objects/"+lib.root+path, originalBearer, "a", nil)
+	}
+	if get(peerPath("writer", first)).StatusCode != 404 {
+		t.Fatal("settled successor did not release old progress")
+	}
+	response := get(peerPath("phone", second))
+	raw, err := io.ReadAll(response.Body)
+	if response.StatusCode != 200 || err != nil || testDigest(raw) != second {
+		t.Fatalf("unsettled successor lost previous progress: %d", response.StatusCode)
 	}
 }
 

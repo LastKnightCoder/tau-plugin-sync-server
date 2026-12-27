@@ -15,7 +15,7 @@ import {
 } from "./archive-format";
 import { commit } from "./archive-commit";
 import { tryActivate } from "./archive-activation";
-import { command, prepareLedger } from "./archive-ledger";
+import { archiveJoinLeaseMs, command, prepareLedger, refreshJoins } from "./archive-ledger";
 import { prepareScans, pending } from "./archive-scan";
 import type { Metadata, StoredObject } from "./metadata";
 import { ProtocolError, record } from "./protocol";
@@ -59,6 +59,13 @@ export class Archive {
     const state: Ledger = JSON.parse(row.ledger);
     valid(state.head.target === this.target && rootFor(scope(state.head)) === this.root);
     return state;
+  }
+  current() {
+    return this.db.atomic(() => {
+      const state = this.load();
+      if (state) refreshJoins(this, state);
+      return state;
+    });
   }
   save(state: Ledger) {
     this.sql.exec(
@@ -159,7 +166,7 @@ export class Archive {
     return tryActivate(this, s, r, device);
   }
   async command(r: RequestData, access: Access) {
-    const state = this.load();
+    const state = this.current();
     if (r.command === "capability")
       return access.automatic
         ? { archive: state ? 1 : 0, automatic: true, target: this.target }
@@ -173,7 +180,7 @@ export class Archive {
         this.sql.exec(
           "INSERT OR REPLACE INTO archive_joining VALUES(?,?)",
           this.target,
-          Date.now() + 900000
+          Date.now() + archiveJoinLeaseMs
         );
       return { accepted: !state };
     }

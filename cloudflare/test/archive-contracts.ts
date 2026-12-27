@@ -210,7 +210,7 @@ async function activated(app: App, source: string) {
     round: randomUUID(),
     candidate,
   });
-  return { lib, frame, owner, phone, claim };
+  return { lib, frame, owner, phone, claim, phoneWatermark: second };
 }
 
 // Fixed, tiny wire documents for the storage service. The independent engine
@@ -522,6 +522,115 @@ export function archiveContracts(current: () => App) {
       expect((await lib.enroll("desk", digest, actor)).active).toBe(true);
       expect((await lib.request(join)).accepted).toBe(false);
       expect((await lib.read()).members).toEqual(["desk"]);
+    });
+    it("unblocks archiving after abandoned registration and requires the new root on retry", async () => {
+      const app = current(),
+        { lib, frame, owner, claim } = await activated(app, "cancelled-registration");
+      const { scope } = lib;
+      const pending = device();
+      const register = { command: "register", scope, actor: "tablet" };
+      const advance = (minutes: number) =>
+        app.control({ action: "advanceClock", advanceMs: minutes * 60_000 });
+      await lib.request(register, pending);
+      await advance(10);
+      await lib.request(register, pending);
+      await restart(app);
+      await advance(16);
+      expect(await lib.read()).toMatchObject({
+        blocked: true,
+        members: ["desk", "phone", "tablet"],
+      });
+      await advance(26);
+      const late = lib.event("tablet", "1", "11");
+      expect((await lib.put(late.key, late.body, pending)).status).toBe(403);
+      const head = await lib.read();
+      expect(head).toMatchObject({ blocked: false, members: ["desk", "phone"] });
+      await lib.request(
+        { command: "status", root: lib.root, target: head.target, actor: "tablet" },
+        pending,
+        403
+      );
+      await lib.request(register, device(), 403);
+      await lib.request({ ...register, actor: "someone-else" }, pending, 403);
+      const task = { ...claim("desk"), revision: head.revision };
+      await lib.request({ command: "claim", scope, task }, owner);
+      const archive = plainArchive(lib, task, frame.hash);
+      for (const [key, bytes] of archive.blobs) await lib.write(key, bytes, owner);
+      await lib.request({ command: "commit", task, scope, root: archive.digest }, owner);
+      await lib.request(register, pending, "reject");
+      const pin = { target: head.target, root: archive.digest };
+      await lib.request({ ...register, pin: { ...pin, root: head.parent } }, pending, "reject");
+      expect((await lib.read()).members).toEqual(["desk", "phone"]);
+      await lib.request({ ...register, pin }, pending);
+      await lib.watermark("tablet", "1", { desk: "1" }, {}, pending);
+      await lib.request({ ...register, pin }, pending);
+      await advance(45);
+      expect(await lib.read()).toMatchObject({
+        blocked: false,
+        members: ["desk", "phone", "tablet"],
+      });
+    });
+    it("gives legacy joins time to finish and preserves writes and active field uploads", async () => {
+      const app = current(),
+        { lib } = await activated(app, "upgraded-registration");
+      const writer = device(),
+        uploading = device();
+      const register = { command: "register", scope: lib.scope };
+      await lib.request({ ...register, actor: "writer" }, writer);
+      await lib.request({ ...register, actor: "uploading" }, uploading);
+      const head = await lib.request({ ...register, actor: "cancelled" }, device());
+      const frame = lib.event("writer", "1", "11");
+      await lib.write(frame.key, frame.body, writer);
+      await lib.request(
+        {
+          command: "stage",
+          scope: lib.scope,
+          target: head.target,
+          parent: head.parent,
+          revision: head.revision,
+          frame: sha("upload"),
+          actor: "uploading",
+          sequence: "1",
+        },
+        uploading
+      );
+      // The previous server persisted the join holds without recording their start time.
+      await app.sql("UPDATE archive_head SET ledger=json_remove(ledger,'$.joinExpires')");
+      await restart(app);
+      await app.control({ action: "advanceClock", advanceMs: 60 * 60_000 });
+      expect((await lib.read()).members).toContain("cancelled");
+      await app.control({ action: "advanceClock", advanceMs: 76 * 60_000 });
+      expect(await lib.read()).toMatchObject({
+        blocked: true,
+        members: ["desk", "phone", "uploading", "writer"],
+      });
+      expect(await (await app.request("/v1/objects/" + frame.key)).text()).toBe(frame.body);
+    });
+    it("keeps an earlier progress report when the retired device's latest report was unsettled", async () => {
+      const app = current(),
+        { lib, frame, owner, phone, claim, phoneWatermark } = await activated(
+          app,
+          "retired-progress"
+        );
+      const { scope } = lib;
+      await lib.watermark("phone", "2", { desk: "1" }, { settled: false }, phone);
+      await lib.retire("desk", "phone", owner);
+      const { members, revision, target } = await lib.read();
+      const task = { ...claim("desk"), members, revision };
+      await lib.request({ command: "claim", scope, task }, owner);
+      const archive = plainArchive(lib, task, frame.hash);
+      for (const [key, bytes] of archive.blobs) await lib.write(key, bytes, owner);
+      await lib.request({ command: "commit", scope, task, root: archive.digest }, owner);
+      await lib.request(
+        { command: "collect", scope, target, revision, root: archive.digest },
+        owner
+      );
+      expect((await app.request("/v1/objects/" + frame.key)).status).toBe(404);
+      const old =
+        "/v1/objects/" + lib.root + "peers/" + sha("phone") + "/" + phoneWatermark + ".json";
+      const restored = await app.request(old);
+      expect(restored.status).toBe(200);
+      expect(sha(await restored.text())).toBe(phoneWatermark);
     });
     it("checks the authority again at PUT commit and leaves unrelated roots intact", async () => {
       const app = current(),

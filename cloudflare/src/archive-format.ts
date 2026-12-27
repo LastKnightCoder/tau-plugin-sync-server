@@ -40,6 +40,7 @@ export interface Report {
   applied: Vector;
 }
 export interface Ledger {
+  joinExpires?: Record<string, number>;
   head: Head;
   clock: string;
   credentials: Record<string, string>;
