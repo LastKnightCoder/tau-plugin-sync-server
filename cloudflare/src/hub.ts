@@ -140,7 +140,10 @@ export class SyncHub extends DurableObject<Env> {
   async archive(namespace: string, body: unknown, access: Access) {
     try {
       const reply = await archiveRequest(this.metadata, this.env.BLOBS, namespace, body, access);
-      if (record(reply.value) && "deleted" in reply.value && reply.value.deleted) this.broadcast(namespace);
+      // A root upload is provisional until the final commit transaction succeeds.
+      const committed = record(body) && body.command === "commit" && reply.status === 200;
+      const collected = record(reply.value) && "deleted" in reply.value && reply.value.deleted;
+      if (committed || collected) this.broadcast(namespace);
       return reply;
     } finally {
       // Even a single-batch repair response or a failed R2 read can leave a resumable scan.
@@ -183,7 +186,12 @@ export class SyncHub extends DurableObject<Env> {
         return { conflict: false, status: 409 };
       throw error;
     }
-    if (result.changed && !rollupStagingObject.test(key) && !(immutable && checkpointPart.test(key)))
+    if (
+      result.changed &&
+      !result.archiveStaged &&
+      !rollupStagingObject.test(key) &&
+      !(immutable && checkpointPart.test(key))
+    )
       this.broadcast(namespace);
     await this.schedule();
     return result;

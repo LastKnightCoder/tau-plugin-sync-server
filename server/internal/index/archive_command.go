@@ -425,5 +425,6 @@ func (i *SQLiteIndex) Archive(ctx context.Context, ns string, raw []byte) (any, 
 	if err = tx.Commit(); err != nil {
 		return nil, Mutation{}, err
 	}
+	mutation.ArchiveCommitted = r.Command == "commit"
 	return result, mutation, nil
 }

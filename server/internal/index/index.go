@@ -11,6 +11,7 @@ import (
 	"fmt"
 	_ "modernc.org/sqlite"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/taunote/tau-sync-server/internal/config"
@@ -38,9 +39,11 @@ type Batch struct {
 	HasMore       bool     `json:"hasMore,omitempty"`
 }
 type Mutation struct {
-	Seq     int64
-	Changed bool
-	Garbage []string
+	ArchiveStaged    bool
+	ArchiveCommitted bool
+	Seq              int64
+	Changed          bool
+	Garbage          []string
 }
 type MetadataIndex interface {
 	ConfigureArchives(map[string]config.Archive, store.BlobStore) error
@@ -189,7 +192,9 @@ func (i *SQLiteIndex) Put(ctx context.Context, namespace string, object Object, 
 	if err = tx.Commit(); err != nil {
 		return Mutation{}, err
 	}
-	return Mutation{Seq: seq, Changed: true, Garbage: garbage}, nil
+	// Only an authorized archive owner can stage files under a controlled root.
+	staged := archive != nil && strings.HasPrefix(object.Path, archive.root+"archive-v1/")
+	return Mutation{Seq: seq, Changed: true, Garbage: garbage, ArchiveStaged: staged}, nil
 }
 func (i *SQLiteIndex) Delete(ctx context.Context, namespace string, keys []string) (Mutation, error) {
 	tx, err := i.db.BeginTx(ctx, nil)

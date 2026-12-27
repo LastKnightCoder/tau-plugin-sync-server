@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
 import { runtime, token, otherToken } from "./runtime";
-import { archiveContracts } from "./archive-contracts";
+import { activated, archiveContracts, interruptedDirectories, plainArchive } from "./archive-contracts";
 import { hubName } from "../src/protocol";
 import { loadConfig } from "../src/config";
 import NodeWebSocket from "ws";
@@ -16,7 +16,7 @@ afterEach(async () => {
 const hash = (bytes: Uint8Array | string) => createHash("sha256").update(bytes).digest("hex");
 const put = (
   key: string,
-  body = key,
+  body: string | Uint8Array = key,
   namespace = "default",
   credential = token,
   immutable = false
@@ -512,6 +512,56 @@ describe("hibernatable WebSocket contracts", () => {
     expect(header.messages.filter(message => message.type === "change")).toHaveLength(2);
     const attachments = await app.control({ action: "attachments" });
     expect(JSON.stringify(attachments)).not.toContain(token);
+  });
+  it("wakes subscribers only after the archive root is committed, keeping staged files in changes", async () => {
+    // A ping is an ordered barrier for earlier frames on this fresh subscription.
+    const expectQuiet = async (client: Awaited<ReturnType<typeof socket>>) => {
+      const start = client.messages.length;
+      await app.control({ action: "alarm" });
+      await vi.waitFor(() => expect(client.messages.slice(start).some(m => m.type === "ping")).toBe(true));
+      expect(client.messages.some(m => m.type === "change")).toBe(false);
+    };
+    const { lib, frame, claim, owner } = await activated(app, "archive-notifications");
+    const task = claim("desk");
+    const archive = plainArchive(lib, task, frame.hash);
+    const commit = { command: "commit", scope: lib.scope, task, root: archive.digest };
+    const staging = await socket();
+    const { cursor } = await changes();
+    await lib.request({ command: "claim", scope: lib.scope, task }, owner);
+    for (const [name, bytes] of archive.blobs) await lib.write(name, bytes, owner);
+    const staged = await changes(cursor);
+    expect(staged.changes.map(entry => entry.path)).toEqual([...archive.blobs.keys()]);
+    await expectQuiet(staging);
+
+    const edit = lib.event("desk", "2", "11");
+    await lib.write(edit.key, edit.body, owner);
+    await vi.waitFor(() => expect(staging.messages.at(-1)).toEqual({ type: "change" }));
+    const ordinary = await socket("other", otherToken);
+    const [name, bytes] = [...archive.blobs][0];
+    expect((await put(name, bytes, "other", otherToken, true)).status).toBe(200);
+    await vi.waitFor(() => expect(ordinary.messages.at(-1)).toEqual({ type: "change" }));
+
+    await interruptedDirectories(lib, owner);
+    const subscriber = await socket();
+    const isolated = await socket("other", otherToken);
+    const before = await changes();
+    await lib.request({ ...commit, root: hash("missing") }, owner, "reject");
+    expect((await lib.read()).parent).toBe(lib.scope.checkpoint);
+    let pending = false;
+    await lib.request(commit, owner, 200, async () => {
+      pending = true;
+      expect((await lib.read()).parent).toBe(lib.scope.checkpoint);
+      await expectQuiet(subscriber);
+    });
+    expect(pending).toBe(true);
+    await vi.waitFor(() => expect(subscriber.messages.at(-1)).toEqual({ type: "change" }));
+    expect((await lib.read()).parent).toBe(archive.digest);
+    expect((await changes(before.cursor)).changes).toEqual([]);
+    await expectQuiet(isolated);
+    const rejoined = await socket();
+    await lib.request(commit, owner, "reject");
+    expect((await lib.read()).parent).toBe(archive.digest);
+    await expectQuiet(rejoined);
   });
   it("keeps rollup staging writes in the feed and wakes subscribers on publication", async () => {
     const peer = await socket();

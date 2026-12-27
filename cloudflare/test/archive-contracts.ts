@@ -182,7 +182,7 @@ function library(app: App, source: string) {
 }
 
 type Library = ReturnType<typeof library>;
-async function activated(app: App, source: string) {
+export async function activated(app: App, source: string) {
   const lib = library(app, source),
     owner = device(),
     phone = device();
@@ -215,7 +215,7 @@ async function activated(app: App, source: string) {
 
 // Fixed, tiny wire documents for the storage service. The independent engine
 // suite covers replay and the application schema.
-function plainArchive(lib: Library, task: Reply, frameHash: string) {
+export function plainArchive(lib: Library, task: Reply, frameHash: string) {
   const { source, epoch, profile, protocolEpoch, schemaRevision } = lib.scope;
   const prefix = lib.root + "archive-v1/";
   const blobs = new Map<string, Uint8Array>();
@@ -295,7 +295,7 @@ function plainArchive(lib: Library, task: Reply, frameHash: string) {
   return { digest, blobs, anchor: anchor.page };
 }
 
-async function interruptedDirectories(lib: Library, owner: string) {
+export async function interruptedDirectories(lib: Library, owner: string) {
   // Interrupted prior attempts can leave unreferenced immutable directories.
   const orphaned: string[] = [];
   for (let offset = 1; offset <= 40; offset++) {

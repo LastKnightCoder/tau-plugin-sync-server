@@ -411,7 +411,7 @@ func (a *API) object(w http.ResponseWriter, r *http.Request, namespace, key stri
 			return
 		}
 		a.Metrics.Uploaded.Add(uint64(value.Size))
-		if mutation.Changed && !rollupStagingObject.MatchString(key) && !(immutable && checkpointPart.MatchString(key)) {
+		if mutation.Changed && !mutation.ArchiveStaged && !rollupStagingObject.MatchString(key) && !(immutable && checkpointPart.MatchString(key)) {
 			a.Notify.Publish(namespace, notify.Signal{Seq: mutation.Seq})
 		}
 		writeJSON(w, 200, map[string]bool{"ok": true})
@@ -634,9 +634,11 @@ func (a *API) archive(w http.ResponseWriter, r *http.Request, ns string) {
 	a.objects.Lock()
 	result, mutation, err := a.Index.Archive(r.Context(), ns, body)
 	a.objects.Unlock()
-	if err == nil && mutation.Changed {
+	if err == nil && (mutation.ArchiveCommitted || mutation.Changed) {
 		a.Notify.Publish(ns, notify.Signal{Seq: mutation.Seq})
-		a.drainArchive()
+		if mutation.Changed {
+			a.drainArchive()
+		}
 	}
 	if err != nil {
 		switch {

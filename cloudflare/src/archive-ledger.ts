@@ -223,6 +223,7 @@ export async function prepareWrite(a: Archive, o: StoredObject, access: Access) 
           archiveObject.test(path) &&
           path.endsWith("/" + o.hash + ".bin")
       );
+      return "archive-staged" as const;
     } else if (path.startsWith("peers/")) {
       valid(peer);
       report(a, l, issuer, o, peer);

@@ -70,8 +70,8 @@ export class Metadata {
     size: number,
     hash: string,
     immutable: boolean,
-    authorize?: (old: StoredObject | undefined, identical: boolean) => boolean | undefined
-  ): { changed: boolean; conflict: boolean } {
+    authorize?: (old: StoredObject | undefined, identical: boolean) => boolean | "archive-staged" | undefined
+  ): { changed: boolean; conflict: boolean; archiveStaged?: boolean } {
     return this.storage.transactionSync(() => {
       const pending = this.sql
         .exec<{ namespace: string; expires: number }>(
@@ -106,7 +106,7 @@ export class Metadata {
         now
       );
       if (old) this.garbage(old.blob_key);
-      return { changed: true, conflict: false };
+      return { changed: true, conflict: false, archiveStaged: protectedKey === "archive-staged" };
     });
   }
   unlink({ namespace, key, blob_key }: StoredObject) {

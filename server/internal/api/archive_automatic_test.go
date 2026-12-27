@@ -475,6 +475,21 @@ func TestAutomaticArchiveExpiresOnlyAbandonedRegistrations(t *testing.T) {
 	check(true, "phone", "staged", "writer", "written")
 }
 
+func TestUnmanagedArchivePathsStillNotify(t *testing.T) {
+	lib := seedOrdinaryLibrary(t)
+	sub := lib.api.Notify.Subscribe("a")
+	defer sub.Close()
+	for _, kind := range []string{"pages", "directories", "roots"} {
+		body := []byte(kind)
+		lib.putAs(t, testDevice(t), "archive-v1/"+kind+"/"+testDigest(body)+".bin", body, http.StatusOK)
+		select {
+		case <-sub.Events:
+		default:
+			t.Fatalf("ordinary %s write suppressed", kind)
+		}
+	}
+}
+
 func TestCollectionKeepsRetiredProgressWithoutSettledSuccessor(t *testing.T) {
 	lib := seedOrdinaryLibrary(t)
 	writer, phone := testDevice(t), testDevice(t)
@@ -531,12 +546,47 @@ func TestCollectionKeepsRetiredProgressWithoutSettledSuccessor(t *testing.T) {
 		"revision": head.Revision, "covered": map[string]string{}, "candidate": covered, "owner": "writer",
 		"objects": true, "round": "2719b60e-5e0a-4895-98f8-48203ebafbed",
 	}
+	sub := lib.api.Notify.Subscribe("a")
+	defer sub.Close()
+	sibling := lib.api.Notify.Subscribe("b")
+	defer sibling.Close()
+	checkSignal := func(stage string, want bool) {
+		t.Helper()
+		select {
+		case <-sub.Events:
+			if !want {
+				t.Errorf("%s woke a subscriber early", stage)
+			}
+		default:
+			if want {
+				t.Errorf("%s did not wake a subscriber", stage)
+			}
+		}
+		select {
+		case <-sibling.Events:
+			t.Fatalf("%s notified a different namespace", stage)
+		default:
+		}
+	}
 	command(map[string]any{"command": "claim", "task": task})
+	checkSignal("claim", false)
+	tail := testJSON(t, map[string]any{
+		"protocol": 1, "source": scope.Source, "epoch": scope.Epoch, "profile": scope.Profile,
+		"id": "writer#2", "actor": "writer", "sequence": "2", "clock": "11",
+	})
+	tailPath := "data/epoch-1/events/" + testDigest(tail) + ".bin"
+	lib.putAs(t, writer, tailPath, tail, 200)
+	checkSignal("concurrent edit", true)
+	cursor := lib.changes(t, "").Cursor
+	var staged []string
 	// A one-frame v2 archive leaves the payload opaque to the service.
 	store := func(kind string, raw []byte) string {
 		t.Helper()
 		digest := testDigest(raw)
-		lib.putAs(t, writer, "archive-v1/"+kind+"/"+digest+".bin", raw, 200)
+		path := "archive-v1/" + kind + "/" + digest + ".bin"
+		lib.putAs(t, writer, path, raw, 200)
+		staged = append(staged, lib.root+path)
+		checkSignal(kind, false)
 		return digest
 	}
 	directory := func(kind string, items ...string) map[string]any {
@@ -550,10 +600,40 @@ func TestCollectionKeepsRetiredProgressWithoutSettledSuccessor(t *testing.T) {
 		"format": "tau-replica-archive", "version": 2, "task": task, "covered": covered, "clock": "10",
 		"payload": payload, "frames": frames, "files": files,
 	}))
+	batch := lib.changes(t, "?cursor="+cursor)
+	var uploaded []string
+	for _, change := range batch.Changes {
+		uploaded = append(uploaded, change.Path)
+	}
+	if !slices.Equal(uploaded, staged) {
+		t.Fatalf("missing archive uploads in changes: %v", uploaded)
+	}
+	reject := func(digest string) {
+		t.Helper()
+		input := map[string]any{"command": "commit", "task": task, "scope": scope, "root": digest}
+		if code := lib.requestWithDevice(t, writer, input).StatusCode; code != http.StatusConflict {
+			t.Fatalf("invalid commit returned %d", code)
+		}
+		checkSignal("rejected commit", false)
+	}
+	reject(testDigest([]byte("missing root")))
 	command(map[string]any{"command": "commit", "task": task, "root": root})
+	checkSignal("commit", true)
+	reject(root)
+	var published struct{ Parent string }
+	if err := json.NewDecoder(command(map[string]any{"command": "read"}).Body).Decode(&published); err != nil || published.Parent != root {
+		t.Fatalf("committed root unavailable after notification: %v", err)
+	}
+	if changes := lib.changes(t, "?cursor="+batch.Cursor); len(changes.Changes) != 0 || changes.Cursor != batch.Cursor {
+		t.Fatalf("archive publication manufactured an object change: %+v", changes)
+	}
 	command(map[string]any{"command": "collect", "target": head.Target, "revision": head.Revision, "root": root})
+	checkSignal("collection", true)
 	get := func(path string) *http.Response {
 		return lib.request(t, "GET", "/v1/objects/"+lib.root+path, originalBearer, "a", nil)
+	}
+	if get(tailPath).StatusCode != 200 {
+		t.Fatal("collection lost concurrent edit")
 	}
 	if get(peerPath("writer", first)).StatusCode != 404 {
 		t.Fatal("settled successor did not release old progress")

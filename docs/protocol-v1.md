@@ -81,7 +81,9 @@ URL 不接受 Query。建立连接后，客户端必须在默认 5 秒内发送�
 
 可选握手 `Authorization: Bearer <token>` 代替帧内 token，namespace 仍由首帧指定。客户端使用首帧方式可避免依赖浏览器自定义 Header。服务端先鉴权并注册空间订阅，再发送 `{"type":"authenticated","heartbeatMs":15000}`，其中 heartbeatMs 表示配置的心跳周期。插件据此设置失活期限，收到确认后报告 `connected`，宿主必须立即补拉，不能仅等待下一条推送。
 
-第一代滚动快照的分片（`rollups/parts/`）和辅助索引（`rollups/frame-index/`）写入仍记入变更日志，但不触发 WebSocket 通知。第一代检查点分片（`checkpoints/<revision>/<profile>/checkpoint-parts/<hash>.bin`）通过 `If-None-Match: *` 创建时也只记入变更日志，补传方在完成后主动重新核验。清单发布、分片的普通覆盖写、删除和其他对象变更照常通知。
+第一代滚动快照的分片（`rollups/parts/`）和辅助索引（`rollups/frame-index/`）写入仍记入变更日志，但不触发 WebSocket 通知。第一代检查点分片（`checkpoints/<revision>/<profile>/checkpoint-parts/<hash>.bin`）通过 `If-None-Match: *` 创建时也只记入变更日志，补传方在完成后主动重新核验。滚动快照和检查点的清单发布、检查点分片的普通覆盖写及删除照常通知。
+
+服务接管资料库后，归档负责人写入 `archive-v1/` 下的正文页、目录和根文件时，服务照常记录对象变更，暂不唤醒订阅者。只有 `commit` 完成核验并成功提交新根，服务才通知该空间。分批检查、失败和重复提交不产生发布通知。提交本身不新增对象变更记录，设备收到提示或重连后须通过 `read` 确认正式根。归档期间的普通编辑和设备声明照常通知。未接管的资料库仍按普通对象处理同名路径。
 
 通知只发送 `{"type":"change"}`。信号可重复、合并、乱序或丢失，不携带业务字节，也不授权推进 cursor、应用水位或 GC。服务端按空间广播，为每个订阅合并尚未发送的唤醒。连续触发通知的写入停止后仍会发送最后一次唤醒。心跳只用于检测连接是否存活。
 
