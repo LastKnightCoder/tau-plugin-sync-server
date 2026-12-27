@@ -1,3 +1,4 @@
+import { expiredScan } from "./archive-diagnostics";
 import type { Archive } from "./archive";
 import type { StoredObject } from "./metadata";
 import {
@@ -26,10 +27,15 @@ export function discardScan(sql: SqlStorage, target: string) {
   sql.exec("DELETE FROM archive_scan WHERE target=?", target);
 }
 export function expireScans(sql: SqlStorage, now: number) {
-  for (const { target } of sql
-    .exec<{ target: string }>("SELECT target FROM archive_scan WHERE expires<=?", now)
-    .toArray())
+  for (const { target, job } of sql
+    .exec<{ target: string; job: string }>(
+      "SELECT target,job FROM archive_scan WHERE expires<=?",
+      now
+    )
+    .toArray()) {
     discardScan(sql, target);
+    expiredScan(target, job);
+  }
 }
 const MiB = 1 << 20;
 function schemaHistory(raw: Uint8Array) {
@@ -124,6 +130,11 @@ export class Scan {
   async advance() {
     const { sql, ns, root, target } = this.a;
     const prior = this.current();
+    const trace = this.a.trace;
+    if (trace) {
+      trace.job = this.job;
+      trace.transition = !prior ? "start" : prior.job === this.job ? "resume" : "replace";
+    }
     if (prior && prior.job !== this.job) discardScan(sql, target);
     let after = prior?.job === this.job ? prior.cursor : root;
     sql.exec(
@@ -154,6 +165,7 @@ export class Scan {
             .toArray().length
         )
           continue;
+        trace?.inspected(file.key.slice(root.length));
         let summary: unknown;
         try {
           summary = await this.inspect(file);
@@ -170,7 +182,10 @@ export class Scan {
             summary = null;
           else throw error;
         }
-        if (this.current()?.job !== this.job) return false;
+        if (this.current()?.job !== this.job) {
+          if (trace) trace.transition = "superseded";
+          return false;
+        }
         const encoded = JSON.stringify(summary);
         valid(encoded && encoded.length <= 6 * MiB);
         sql.exec(
@@ -183,8 +198,12 @@ export class Scan {
       }
       if (files.length < 128 && after === files.at(-1)?.key) break;
     }
-    if (this.current()?.cursor !== start) return false;
+    if (this.current()?.cursor !== start) {
+      if (trace) trace.transition = "overlap";
+      return false;
+    }
     sql.exec("UPDATE archive_scan SET cursor=? WHERE target=?", after, target);
+    trace?.sample(this.a, path => this.relevant(path));
     return !full();
   }
   finish<T>(fn: () => T) {
@@ -202,6 +221,7 @@ export class Scan {
           target
         )) {
           if (this.relevant(row.key.slice(root.length))) {
+            if (this.a.trace) this.a.trace.transition = "gap";
             sql.exec("UPDATE archive_scan SET cursor=? WHERE target=?", root, target);
             return pending;
           }

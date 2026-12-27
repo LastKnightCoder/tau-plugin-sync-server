@@ -309,6 +309,50 @@ async function interruptedDirectories(lib: Library, owner: string) {
 
 export function archiveContracts(current: () => App) {
   describe("automatic archive contracts in workerd", () => {
+    it("distinguishes resumed scans and rejected registrations without exposing library or device values", async () => {
+      const app = current(),
+        source = "private-source-canary",
+        actor = "private-actor-canary",
+        lib = library(app, source),
+        owner = device();
+      await lib.seed();
+      const proof = await lib.watermark(actor);
+      for (let n = 2; n < 70; n++) await lib.watermark(actor, String(n));
+      const latest = await lib.watermark(actor, "70");
+      expect(await lib.enroll(actor, proof, owner)).toMatchObject({
+        accepted: false,
+        active: false,
+      });
+      expect(await lib.enroll(actor, latest, owner)).toMatchObject({ active: true });
+      const lines = await app.control<string[]>({ action: "logs" });
+      const traces = lines
+        .map(line => JSON.parse(line))
+        .filter(row => row.event === "archive_scan");
+      const first = traces[0];
+      expect(first).toMatchObject({ transition: "start", outcome: "pending", requester: 1 });
+      expect(first.checked).toBeGreaterThan(0);
+      expect(first.remaining).toBeGreaterThan(0);
+      expect(first.checked + first.remaining).toBe(71);
+      expect(traces[1]).toMatchObject({ transition: "resume", job: first.job });
+      const rejected = traces.findIndex(
+        t => t.outcome === "rejected" && t.stage === "stale-registration"
+      );
+      expect(rejected).toBeGreaterThan(0);
+      expect(traces[rejected + 1].transition).toBe("start");
+      expect(traces.at(-1).outcome).toBe("activated");
+      for (const value of [
+        source,
+        actor,
+        proof,
+        owner,
+        latest,
+        lib.root,
+        lib.checkpoint,
+        lib.scope.profile,
+      ])
+        expect(lines.join(" ")).not.toContain(value);
+    });
+
     it("keeps old clients ordinary and binds automatic enrollment to its namespace and target", async () => {
       const app = current(),
         lib = library(app, "scope");
@@ -743,6 +787,15 @@ export function archiveContracts(current: () => App) {
       await Promise.all([compete(0), compete(1)]);
       const winner = (await lib.read()).task;
       expect(tasks).toContainEqual(winner);
+      const reports = (await app.control<string[]>({ action: "logs" })).map(line =>
+        JSON.parse(line)
+      );
+      const claimLogs = reports.filter(
+        row => row.event === "archive_scan" && row.command === "claim"
+      );
+      expect(new Set(claimLogs.map(row => row.owner))).toEqual(
+        new Set([(winner as Reply).owner === "desk" ? 1 : 2])
+      );
       await restart(app);
       await Promise.all([compete(0), compete(1)]);
       expect((await lib.read()).task).toEqual(winner);
@@ -833,6 +886,14 @@ export function archiveContracts(current: () => App) {
         interrupted = true;
       });
       expect(interrupted, "fixture did not span a verification boundary").toBe(true);
+      const traces = (await app.control<string[]>({ action: "logs" })).map(line =>
+        JSON.parse(line)
+      );
+      const committed = traces
+        .filter(row => row.event === "archive_scan" && row.command === "commit")
+        .at(-1);
+      expect(committed).toMatchObject({ outcome: "ok", committedBy: 1 });
+      expect(committed.owner).toBeUndefined();
       await restart(app);
       expect((await lib.read()).parent).toBe(archive.digest);
       expect(

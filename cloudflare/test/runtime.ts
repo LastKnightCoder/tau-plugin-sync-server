@@ -11,6 +11,7 @@ export async function runtime(variables: Variables = {}) {
     await build({
       entryPoints: [new URL("worker.ts", import.meta.url).pathname],
       bundle: true,
+      define: { TAU_ARCHIVE_DIAGNOSTICS: "true" },
       write: false,
       format: "esm",
       platform: "neutral",

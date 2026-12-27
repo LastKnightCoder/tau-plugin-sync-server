@@ -175,6 +175,8 @@ function roster(scan: Scan, declared: ReturnType<typeof rules>) {
     const e = enrolled.get(id),
       report = reports.get(id),
       watermark = latest.get(id);
+    if (a.trace && e && report && e.digest !== report.watermark)
+      a.trace.stage = "stale-registration";
     valid(
       watermark?.profile === s.profile &&
         watermark.schemaRevision === s.schemaRevision &&
@@ -291,15 +293,19 @@ function checkpoint(scan: Scan, file: string, origin: Rule) {
 function activate(scan: Scan, r: RequestData, device: string) {
   const { a, s } = scan;
   valid(!a.joining() && !a.load() && actor(r.actor));
+  if (a.trace) a.trace.stage = "format";
   const declared = rules(scan, r);
   const { profiles, witnesses, origin } = declared;
+  if (a.trace) a.trace.stage = "roster";
   const group = roster(scan, declared);
   const { members, retired, reports, credentials } = group;
   valid(credentials[device] === r.actor);
   const prefix = a.data + "checkpoints/" + origin.schemaRevision + "/" + origin.profile + "/";
+  if (a.trace) a.trace.stage = "checkpoint";
   const initial = a.db.get(a.ns, prefix + "checkpoint.json");
   valid(initial);
   let repair = !checkpoint(scan, prefix, origin);
+  if (a.trace) a.trace.stage = "rollup";
   const prior = approvedRollup(scan, group, origin);
   const missing = new Set<string>();
   if (prior) {
@@ -324,6 +330,7 @@ function activate(scan: Scan, r: RequestData, device: string) {
     for (const id of Object.keys(prior.doc.covered))
       valid((counts.get(id) ?? 0n) === at(prior.doc.covered, id));
   }
+  if (a.trace) a.trace.stage = "events";
   const highest: Vector = Object.create(null),
     counts = new Map<string, bigint>();
   for (const o of scan.files(a.root)) {
@@ -348,8 +355,13 @@ function activate(scan: Scan, r: RequestData, device: string) {
     counts.set(e.actor, (counts.get(e.actor) ?? 0n) + 1n);
     if (count(e.sequence) > at(highest, e.actor)) highest[e.actor] = e.sequence;
   }
-  if (repair || missing.size)
+  if (repair || missing.size) {
+    if (a.trace) {
+      a.trace.repairEvents = missing.size;
+      a.trace.repairInputs = repair;
+    }
     return { accepted: true, active: false, repair: true, rollup: prior?.id };
+  }
   for (const [id, n] of counts) valid(n === at(highest, id));
   for (const o of scan.files(a.data + "events/")) insert(a, scan.summary<EventInfo>(o));
   const state: Ledger = {
@@ -370,6 +382,7 @@ function activate(scan: Scan, r: RequestData, device: string) {
     profiles,
     witnesses,
   };
+  if (a.trace) a.trace.stage = "reports";
   for (const report of Object.values(reports)) {
     valid(covers(highest, report.applied));
     if (report.settled) confirm(a, state, report);

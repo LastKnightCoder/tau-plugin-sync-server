@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { archiveDiagnostics } from "./archive-diagnostics";
 import { collect } from "./archive-collect";
 import {
   actor,
@@ -74,6 +75,7 @@ export class Archive {
       JSON.stringify(state)
     );
   }
+  trace?: ReturnType<typeof archiveDiagnostics>;
   reads = 0;
   readBytes = 0;
   private async content(object: StoredObject, limit: number) {
@@ -81,7 +83,9 @@ export class Archive {
     // Charge failed field reads as well as successful top-level objects.
     this.reads++;
     this.readBytes += object.size;
+    const started = this.trace && Date.now();
     const result = await this.bucket.get(object.blob_key);
+    if (this.trace && started !== undefined) this.trace.getMs += Date.now() - started;
     valid(result && result.size === object.size);
     return result;
   }
@@ -167,6 +171,7 @@ export class Archive {
   }
   async command(r: RequestData, access: Access) {
     const state = this.current();
+    if (this.trace) this.trace.head = state?.head;
     if (r.command === "capability")
       return access.automatic
         ? { archive: state ? 1 : 0, automatic: true, target: this.target }
@@ -226,8 +231,15 @@ export async function archiveRequest(
       ? body.root
       : rootFor(scope(body.scope));
     valid(typeof root === "string");
-    const result = await new Archive(db, bucket, ns, root).command(body, access);
-    return { status: result === pending ? 202 : 200, value: result };
+    const archive = new Archive(db, bucket, ns, root);
+    archive.trace = archiveDiagnostics(body.command);
+    let result;
+    try {
+      result = await archive.command(body, access);
+      return { status: result === pending ? 202 : 200, value: result };
+    } finally {
+      archive.trace?.report(archive, body, result);
+    }
   } catch (error) {
     if (error instanceof ProtocolError)
       return { status: error.status, value: { error: error.code } };
