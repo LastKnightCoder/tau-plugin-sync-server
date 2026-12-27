@@ -11,15 +11,25 @@ console.warn = (...values: unknown[]) => {
 
 // Test-only transport faults and clock controls; this entrypoint is never deployed.
 export class TestHub extends SyncHub {
+  private readonly reads = new Map<string, number>();
+  private readonly held = new Map<string, () => void>();
+  private paused = new Set<string>();
+  private failRead?: string;
   private failGarbage = false;
   private loseCommit = false;
   constructor(ctx: DurableObjectState, env: Env) {
     const bucket = env.BLOBS;
     let unavailable = () => false;
+    let onRead: (key: string) => Promise<void>;
     super(ctx, {
       ...env,
       BLOBS: new Proxy(bucket, {
         get(target, property) {
+          if (property === "get")
+            return async (key: string, options?: R2GetOptions) => {
+              await onRead(key);
+              return target.get(key, options);
+            };
           if (property === "delete")
             return async (keys: string | string[]) => {
               if (unavailable()) throw new Error("injected_transport_failure");
@@ -31,6 +41,12 @@ export class TestHub extends SyncHub {
       }),
     });
     unavailable = () => this.failGarbage;
+    onRead = async key => {
+      if (!this.paused.has(key)) return;
+      this.reads.set(key, (this.reads.get(key) ?? 0) + 1);
+      if (!this.held.has(key)) await new Promise<void>(resolve => this.held.set(key, resolve));
+      if (this.failRead === key) throw new Error("injected_transport_failure");
+    };
   }
   override async put(...args: Parameters<SyncHub["put"]>) {
     const result = await super.put(...args);
@@ -44,6 +60,7 @@ export class TestHub extends SyncHub {
     if (new URL(request.url).pathname !== "/__control") return super.fetch(request);
     const command = await request.json<{
       action: string;
+      blobs?: string[];
       sql?: string;
       params?: (string | number)[];
       advanceMs?: number;
@@ -53,6 +70,19 @@ export class TestHub extends SyncHub {
       enabled?: boolean;
     }>();
     switch (command.action) {
+      case "holdReads":
+        this.reads.clear();
+        this.paused = new Set(command.blobs);
+        this.failRead = undefined;
+        break;
+      case "readAttempts":
+        return Response.json(Object.fromEntries(this.reads));
+      case "releaseReads":
+        this.failRead = command.key;
+        this.paused.clear();
+        for (const release of [...this.held.values()].reverse()) release();
+        this.held.clear();
+        break;
       case "advanceClock":
         Date.now = () => now() + (command.advanceMs ?? 0);
         break;

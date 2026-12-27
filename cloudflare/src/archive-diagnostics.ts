@@ -56,7 +56,17 @@ class ArchiveDiagnostics {
     | "reports";
   repairEvents?: number;
   repairInputs?: boolean;
-  getMs = 0;
+  private active = 0;
+  private since = 0;
+  private getMs = 0;
+  private peak = 0;
+  startRead() {
+    if (!this.active++) this.since = Date.now();
+    this.peak = Math.max(this.peak, this.active);
+  }
+  endRead() {
+    if (!--this.active) this.getMs += Date.now() - this.since;
+  }
   head?: Head;
   constructor(private readonly command: (typeof commands)[number]) {}
 
@@ -148,6 +158,7 @@ class ArchiveDiagnostics {
           reads: a.reads,
           bytes: a.readBytes,
           getMs: this.getMs,
+          peak: this.peak,
           elapsedMs: Date.now() - this.started,
           requester: this.command === "enroll" || status ? slot(request.actor) : undefined,
           task: task ? digest(a.target + "/" + task.round).slice(0, 16) : undefined,

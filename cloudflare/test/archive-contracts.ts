@@ -309,6 +309,43 @@ async function interruptedDirectories(lib: Library, owner: string) {
 
 export function archiveContracts(current: () => App) {
   describe("automatic archive contracts in workerd", () => {
+    it("retries a failed read without skipping events that finished out of order", async () => {
+      const app = current(),
+        lib = library(app, "interrupted"),
+        owner = device();
+      await lib.seed();
+      for (let n = 1; n <= 5; n++) {
+        const event = lib.event("desk", String(n), String(n));
+        await lib.write(event.key, event.body);
+      }
+      const digest = await lib.watermark("desk", "1", { desk: "5" });
+      const { target } = await lib.capability();
+      const blobs = (
+        await app.sql("SELECT blob_key FROM objects WHERE key LIKE '%/events/%' ORDER BY key")
+      ).map(row => row.blob_key);
+      expect(blobs.length).toBeGreaterThan(1);
+      await app.control({ action: "holdReads", blobs });
+      const first = lib.request(
+        { command: "enroll", scope: lib.scope, actor: "desk", digest, members: ["desk"], target },
+        owner,
+        500
+      );
+      try {
+        await vi.waitFor(async () => {
+          const reads = await app.control({ action: "readAttempts" });
+          expect(Object.keys(reads).length).toBeGreaterThan(1);
+        });
+      } finally {
+        await app.control({ action: "releaseReads", key: blobs[1] });
+      }
+      await first;
+      expect((await lib.capability()).active).toBe(false);
+      expect(await lib.enroll("desk", digest, owner)).toMatchObject({ active: true });
+      expect(await app.sql("SELECT sequence FROM archive_tail ORDER BY sequence")).toEqual(
+        ["1", "2", "3", "4", "5"].map(sequence => ({ sequence }))
+      );
+    });
+
     it("distinguishes resumed scans and rejected registrations without exposing library or device values", async () => {
       const app = current(),
         source = "private-source-canary",

@@ -129,5 +129,5 @@ E2E 另行启动真实 `wrangler dev --local` 进程，直接加载未修改的�
 归档诊断默认关闭。需要观察当前请求时，给 `wrangler versions upload` 增加 `--define TAU_ARCHIVE_DIAGNOSTICS:true`，按原流程核对绑定并发布。通过 `wrangler tail` 仅提取 `archive_scan` 应用消息，不保存完整请求。恢复普通构建即可关闭。该选项不改变 HTTP 协议、持久状态或回收条件。
 
 - 按 `library` 和 `job` 短摘要对照同一范围。重复核验相同范围时摘要相同，用 `transition` 区分新一轮 `start`、续跑 `resume`、并发重叠 `overlap` 和补查新增文件 `gap`。核验未通过时查看 `outcome` 和 `stage`。
-- `files` 统计本批实际尝试核对的对象类别，`reads` 和 `bytes` 包括关联读取，`getMs` 仅计 R2 成功返回对象的等待，`elapsedMs` 包含读取正文和验证。每个实例至多每分钟抽查一次索引，`checked` 与 `remaining` 是当时仍在目录中的已检查和待检查对象数。超过 25,000 个对象时只显示 `limited`。抽查增加索引读取，不额外读取 R2。
+- `files` 统计本批实际尝试核对的对象类别，`reads` 和 `bytes` 包括关联读取，`getMs` 统计等待 R2 返回对象的时间，重叠区间只算一次，`peak` 是本批同时发出的读取峰值，`elapsedMs` 包含读取正文和验证。每个实例至多每分钟抽查一次索引，`checked` 与 `remaining` 是当时仍在目录中的已检查和待检查对象数。超过 25,000 个对象时只显示 `limited`。抽查增加索引读取，不额外读取 R2。
 - 设备编号从 1 开始，按照该轮成员的设备标识升序排列。`requester` 表示登记或查询设备，`owner` 表示当前已领取任务的设备，`committedBy` 按已提交任务当时的成员列表编号。核验期间可能还没有负责人。

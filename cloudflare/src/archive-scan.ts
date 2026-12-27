@@ -127,6 +127,28 @@ export class Scan {
       )
       .toArray()[0];
   }
+  private async inspectFile(file: StoredObject) {
+    this.a.trace?.inspected(file.key.slice(this.a.root.length));
+    let summary: unknown;
+    try {
+      summary = await this.inspect(file);
+    } catch (error) {
+      // A damaged orphan must not obstruct a healthy root. A referenced
+      // object without a valid summary will fail the closure check.
+      if (error instanceof MissingField) summary = { missing: true };
+      else if (
+        error instanceof ProtocolError ||
+        error instanceof SyntaxError ||
+        error instanceof TypeError ||
+        (error instanceof Error && "code" in error && String(error.code).startsWith("Z_"))
+      )
+        summary = null;
+      else throw error;
+    }
+    const encoded = JSON.stringify(summary);
+    valid(encoded && encoded.length <= 6 * MiB);
+    return encoded;
+  }
   async advance() {
     const { sql, ns, root, target } = this.a;
     const prior = this.current();
@@ -144,9 +166,9 @@ export class Scan {
       after,
       Date.now() + 3600000
     );
-    const full = () => this.a.reads >= 32 || this.a.readBytes >= 8 * MiB;
     const start = after;
-    while (!full()) {
+    let more = false;
+    pages: for (;;) {
       const files = sql
         .exec<StoredObject>(
           "SELECT * FROM objects WHERE namespace=? AND key>? AND key<? ORDER BY key LIMIT 128",
@@ -155,48 +177,64 @@ export class Scan {
           root.slice(0, -1) + "0"
         )
         .toArray();
-      if (!files.length) break;
-      for (const file of files) {
-        after = file.key;
-        if (!this.relevant(file.key.slice(root.length))) continue;
-        if (
-          sql
-            .exec("SELECT 1 FROM archive_checks WHERE target=? AND blob=?", target, file.blob_key)
-            .toArray().length
-        )
-          continue;
-        trace?.inspected(file.key.slice(root.length));
-        let summary: unknown;
-        try {
-          summary = await this.inspect(file);
-        } catch (error) {
-          // A damaged orphan must not obstruct a healthy root. A referenced
-          // object without a valid summary will fail the closure check.
-          if (error instanceof MissingField) summary = { missing: true };
-          else if (
-            error instanceof ProtocolError ||
-            error instanceof SyntaxError ||
-            error instanceof TypeError ||
-            (error instanceof Error && "code" in error && String(error.code).startsWith("Z_"))
-          )
-            summary = null;
-          else throw error;
+      let index = 0;
+      while (index < files.length) {
+        const group: StoredObject[] = [];
+        let bytes = this.a.readBytes;
+        while (index < files.length && group.length < 4) {
+          const file = files[index];
+          const path = file.key.slice(root.length);
+          if (
+            this.relevant(path) &&
+            !sql
+              .exec("SELECT 1 FROM archive_checks WHERE target=? AND blob=?", target, file.blob_key)
+              .toArray().length
+          ) {
+            // Only these independent inputs need a single bounded read without decompression.
+            const small =
+              file.size <= 256 * 1024 &&
+              (path.startsWith("peers/") || path.startsWith("data/epoch-1/events/"));
+            if (group.length && !small) break;
+            if (
+              this.a.reads + group.length >= 32 ||
+              ((this.a.reads || group.length) && bytes + file.size > 8 * MiB)
+            ) {
+              if (group.length) break;
+              more = true;
+              break pages;
+            }
+            group.push(file);
+            bytes += file.size;
+            after = file.key;
+            index++;
+            if (!small) break;
+          } else {
+            after = file.key;
+            index++;
+          }
         }
+        if (!group.length) continue;
+        // Drain siblings even on transient failure before another batch can take over.
+        const results = await Promise.allSettled(group.map(file => this.inspectFile(file)));
         if (this.current()?.job !== this.job) {
           if (trace) trace.transition = "superseded";
           return false;
         }
-        const encoded = JSON.stringify(summary);
-        valid(encoded && encoded.length <= 6 * MiB);
-        sql.exec(
-          "INSERT OR REPLACE INTO archive_checks VALUES(?,?,?)",
-          target,
-          file.blob_key,
-          encoded
-        );
-        if (full()) break;
+        for (const [n, result] of results.entries()) {
+          if (result.status === "rejected") throw result.reason;
+          sql.exec(
+            "INSERT OR REPLACE INTO archive_checks VALUES(?,?,?)",
+            target,
+            group[n].blob_key,
+            result.value
+          );
+        }
+        if (this.a.reads >= 32 || this.a.readBytes >= 8 * MiB) {
+          more = true;
+          break pages;
+        }
       }
-      if (files.length < 128 && after === files.at(-1)?.key) break;
+      if (files.length < 128) break;
     }
     if (this.current()?.cursor !== start) {
       if (trace) trace.transition = "overlap";
@@ -204,7 +242,7 @@ export class Scan {
     }
     sql.exec("UPDATE archive_scan SET cursor=? WHERE target=?", after, target);
     trace?.sample(this.a, path => this.relevant(path));
-    return !full();
+    return !more;
   }
   finish<T>(fn: () => T) {
     const { db, sql, target, root, ns } = this.a;

@@ -83,11 +83,14 @@ export class Archive {
     // Charge failed field reads as well as successful top-level objects.
     this.reads++;
     this.readBytes += object.size;
-    const started = this.trace && Date.now();
-    const result = await this.bucket.get(object.blob_key);
-    if (this.trace && started !== undefined) this.trace.getMs += Date.now() - started;
-    valid(result && result.size === object.size);
-    return result;
+    this.trace?.startRead();
+    try {
+      const result = await this.bucket.get(object.blob_key);
+      valid(result && result.size === object.size);
+      return result;
+    } finally {
+      this.trace?.endRead();
+    }
   }
   async verify(object: StoredObject, limit: number) {
     const result = await this.content(object, limit);
