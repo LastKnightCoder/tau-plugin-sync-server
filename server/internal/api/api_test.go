@@ -206,20 +206,22 @@ func (f *fixture) connect(t *testing.T, token, namespace string) *websocket.Conn
 	}
 	return connection
 }
+func (f *fixture) changes(t *testing.T, cursor string) metadata.Batch {
+	t.Helper()
+	response := f.request(t, "GET", "/v1/changes"+cursor, "private-token-canary", "a", nil)
+	var batch metadata.Batch
+	if err := json.NewDecoder(response.Body).Decode(&batch); err != nil {
+		t.Fatal(err)
+	}
+	return batch
+}
+
 func TestRollupStagingWritesStayInFeedAndManifestWakesSubscribers(t *testing.T) {
 	f := setup(t)
 	sub := f.api.Notify.Subscribe("a")
 	defer sub.Close()
 	const token = "private-token-canary"
-	changes := func(cursor string) metadata.Batch {
-		response := f.request(t, "GET", "/v1/changes"+cursor, token, "a", nil)
-		var batch metadata.Batch
-		if err := json.NewDecoder(response.Body).Decode(&batch); err != nil {
-			t.Fatal(err)
-		}
-		return batch
-	}
-	cursor := changes("").Cursor
+	cursor := f.changes(t, "").Cursor
 	root := "tau-replica-v1/" + strings.Repeat("a", 64) + "/data/epoch-1/rollups/"
 	put := func(key string) {
 		if response := f.request(t, "PUT", "/v1/objects/"+root+key, token, "a", []byte(key)); response.StatusCode != 200 {
@@ -230,7 +232,7 @@ func TestRollupStagingWritesStayInFeedAndManifestWakesSubscribers(t *testing.T) 
 	index := "frame-index/" + strings.Repeat("c", 64) + ".bin"
 	put(part)
 	put(index)
-	batch := changes("?cursor=" + cursor)
+	batch := f.changes(t, "?cursor="+cursor)
 	if len(batch.Changes) != 2 || batch.Changes[0].Path != root+part || batch.Changes[1].Path != root+index {
 		t.Fatalf("missing staging writes: %v", batch.Changes)
 	}
@@ -245,6 +247,70 @@ func TestRollupStagingWritesStayInFeedAndManifestWakesSubscribers(t *testing.T) 
 	default:
 		t.Fatal("manifest did not wake subscribers")
 	}
+}
+
+func TestImmutableCheckpointRepairsStayInFeedWithoutWakingSubscribers(t *testing.T) {
+	f := setup(t)
+	sub := f.api.Notify.Subscribe("a")
+	defer sub.Close()
+	const token = "private-token-canary"
+	const prefix = "/v1/objects/"
+	root := "tau-replica-v1/" + strings.Repeat("a", 64) + "/data/epoch-1/checkpoints/60/" + strings.Repeat("b", 64) + "/"
+	put := func(key, body string) {
+		t.Helper()
+		request, err := http.NewRequest("PUT", f.server.URL+prefix+key, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		request.Header.Set("Authorization", "Bearer "+token)
+		request.Header.Set("X-Tau-Namespace", "a")
+		request.Header.Set("If-None-Match", "*")
+		response, err := http.DefaultClient.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		response.Body.Close()
+		if response.StatusCode != 200 {
+			t.Fatalf("put %s: %d", key, response.StatusCode)
+		}
+	}
+	cursor := f.changes(t, "").Cursor
+	var keys []string
+	for _, body := range []string{"first", "second"} {
+		hash := sha256.Sum256([]byte(body))
+		key := root + "checkpoint-parts/" + hex.EncodeToString(hash[:]) + ".bin"
+		put(key, body)
+		keys = append(keys, key)
+	}
+	batch := f.changes(t, "?cursor="+cursor)
+	if len(batch.Changes) != len(keys) || batch.Changes[0].Path != keys[0] || batch.Changes[1].Path != keys[1] {
+		t.Fatalf("missing checkpoint repairs: %v", batch.Changes)
+	}
+	select {
+	case <-sub.Events:
+		t.Fatal("checkpoint repairs woke subscribers")
+	default:
+	}
+	notified := func(operation string) {
+		t.Helper()
+		select {
+		case <-sub.Events:
+		default:
+			t.Fatalf("%s did not wake subscribers", operation)
+		}
+	}
+	put(root+"checkpoint.json", "manifest")
+	notified("publication")
+	if response := f.request(t, "PUT", prefix+keys[0], token, "a", []byte("updated")); response.StatusCode != 200 {
+		t.Fatal(response.StatusCode)
+	}
+	notified("replacement")
+	if response := f.request(t, "DELETE", prefix+keys[1], token, "a", nil); response.StatusCode != 200 {
+		t.Fatal(response.StatusCode)
+	}
+	notified("deletion")
+	put(strings.Replace(keys[0], "/epoch-1/", "/epoch-2/", 1), "first")
+	notified("unknown protocol generation")
 }
 
 func TestAuthenticatedPushCRUDAndLogsNeverExposeCredentialsOrContent(t *testing.T) {

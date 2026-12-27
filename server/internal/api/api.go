@@ -30,6 +30,9 @@ import (
 // Rollup readers discover completed snapshots through the manifest.
 var rollupStagingObject = regexp.MustCompile("^tau-replica-v1/[a-f0-9]{64}/data/epoch-1/rollups/(parts|frame-index)/[a-f0-9]{64}\\.bin$")
 
+// A repairer rechecks the completed checkpoint itself. Pushing each missing part aborts older repairers.
+var checkpointPart = regexp.MustCompile(`^tau-replica-v1/[a-f0-9]{64}/data/epoch-1/checkpoints/[1-9][0-9]*/[a-f0-9]{64}/checkpoint-parts/[a-f0-9]{64}\.bin$`)
+
 type limiterEntry struct {
 	since time.Time
 	count int
@@ -386,7 +389,8 @@ func (a *API) object(w http.ResponseWriter, r *http.Request, namespace, key stri
 			return
 		}
 		a.objects.Lock()
-		mutation, err := a.Index.Put(r.Context(), namespace, metadata.Object{Path: key, Blob: blob, Size: value.Size, Hash: value.Hash}, r.Header.Get("If-None-Match") == "*")
+		immutable := r.Header.Get("If-None-Match") == "*"
+		mutation, err := a.Index.Put(r.Context(), namespace, metadata.Object{Path: key, Blob: blob, Size: value.Size, Hash: value.Hash}, immutable)
 		if err == nil {
 			stored = mutation.Changed
 			a.collect(r.Context(), mutation.Garbage)
@@ -407,7 +411,7 @@ func (a *API) object(w http.ResponseWriter, r *http.Request, namespace, key stri
 			return
 		}
 		a.Metrics.Uploaded.Add(uint64(value.Size))
-		if mutation.Changed && !rollupStagingObject.MatchString(key) {
+		if mutation.Changed && !rollupStagingObject.MatchString(key) && !(immutable && checkpointPart.MatchString(key)) {
 			a.Notify.Publish(namespace, notify.Signal{Seq: mutation.Seq})
 		}
 		writeJSON(w, 200, map[string]bool{"ok": true})

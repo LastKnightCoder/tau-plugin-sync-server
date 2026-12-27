@@ -526,6 +526,32 @@ describe("hibernatable WebSocket contracts", () => {
     expect((await put(manifest)).status).toBe(200);
     await vi.waitFor(() => expect(peer.messages.at(-1)).toEqual({ type: "change" }));
   });
+  it("records immutable checkpoint repairs silently and notifies publication, replacement and deletion", async () => {
+    const peer = await socket();
+    const { cursor } = await changes();
+    const root = `tau-replica-v1/${hash("library")}/data/epoch-1/checkpoints/60/${hash("profile")}/`;
+    const parts = ["first", "second"].map(body => ({
+      key: root + "checkpoint-parts/" + hash(body) + ".bin",
+      body,
+    }));
+    for (const { key, body } of parts)
+      expect((await put(key, body, "default", token, true)).status).toBe(200);
+    expect((await changes(cursor)).changes.map(change => change.path)).toEqual(parts.map(p => p.key));
+    expect(peer.messages.some(message => message.type === "change")).toBe(false);
+
+    expect((await put(root + "checkpoint.json", "manifest", "default", token, true)).status).toBe(200);
+    await vi.waitFor(() => expect(peer.messages.at(-1)).toEqual({ type: "change" }));
+    const replacement = await socket();
+    expect((await put(parts[0].key, "updated")).status).toBe(200);
+    await vi.waitFor(() => expect(replacement.messages.at(-1)).toEqual({ type: "change" }));
+    const deletion = await socket();
+    expect((await app.request("/v1/objects/" + parts[1].key, { method: "DELETE" })).status).toBe(200);
+    await vi.waitFor(() => expect(deletion.messages.at(-1)).toEqual({ type: "change" }));
+    const unknown = await socket();
+    const nextEpoch = parts[0].key.replace("/epoch-1/", "/epoch-2/");
+    expect((await put(nextEpoch, parts[0].body, "default", token, true)).status).toBe(200);
+    await vi.waitFor(() => expect(unknown.messages.at(-1)).toEqual({ type: "change" }));
+  });
   it("restores authenticated namespace subscriptions across real hibernation eviction", async () => {
     const a = await socket();
     await app.mf.unsafeEvictDurableObject("tau-tests", "TestHub", {

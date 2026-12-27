@@ -13,6 +13,10 @@ const changeIntervalMs = 200;
 const rollupStagingObject =
   /^tau-replica-v1\/[a-f0-9]{64}\/data\/epoch-1\/rollups\/(parts|frame-index)\/[a-f0-9]{64}\.bin$/;
 
+// A repairer rechecks the completed checkpoint itself. Pushing each missing part aborts older repairers.
+const checkpointPart =
+  /^tau-replica-v1\/[a-f0-9]{64}\/data\/epoch-1\/checkpoints\/[1-9][0-9]*\/[a-f0-9]{64}\/checkpoint-parts\/[a-f0-9]{64}\.bin$/;
+
 interface Attachment {
   authenticated: boolean;
   namespace?: string;
@@ -179,7 +183,8 @@ export class SyncHub extends DurableObject<Env> {
         return { conflict: false, status: 409 };
       throw error;
     }
-    if (result.changed && !rollupStagingObject.test(key)) this.broadcast(namespace);
+    if (result.changed && !rollupStagingObject.test(key) && !(immutable && checkpointPart.test(key)))
+      this.broadcast(namespace);
     await this.schedule();
     return result;
   }
