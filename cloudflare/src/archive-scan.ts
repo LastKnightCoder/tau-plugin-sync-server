@@ -15,6 +15,8 @@ import { decode, hash, parse, readPeer, valid, type Scope } from "./archive-form
 import { profileDigest } from "./archive-revisions";
 import { ProtocolError } from "./protocol";
 
+// Only the completion signal is shared. Each caller must recheck its own authority.
+const running = new Map<string, Promise<void>>();
 export const pending = { pending: true, accepted: true, active: false };
 export function prepareScans(sql: SqlStorage) {
   sql.exec(`
@@ -56,6 +58,7 @@ function schemaHistory(raw: Uint8Array) {
 // Cache only checked descriptions, never row bodies. Every lookup is bound to the
 // immutable blob selected by the current index inside the final transaction.
 export class Scan {
+  private retry = false;
   constructor(
     readonly a: Archive,
     readonly job: string,
@@ -149,7 +152,33 @@ export class Scan {
     valid(encoded && encoded.length <= 6 * MiB);
     return encoded;
   }
-  async advance() {
+  async run<T>(finish: () => T) {
+    const { target, trace } = this.a;
+    const current = running.get(target);
+    if (current) {
+      if (trace) {
+        trace.job = this.job;
+        trace.transition = "overlap";
+      }
+      await current;
+      return pending;
+    }
+    let release!: () => void;
+    running.set(
+      target,
+      new Promise<void>(resolve => {
+        release = resolve;
+      })
+    );
+    try {
+      if (!(await this.advance())) return pending;
+      return this.finish(finish);
+    } finally {
+      running.delete(target);
+      release();
+    }
+  }
+  private async advance() {
     const { sql, ns, root, target } = this.a;
     const prior = this.current();
     const trace = this.a.trace;
@@ -171,10 +200,13 @@ export class Scan {
     pages: for (;;) {
       const files = sql
         .exec<StoredObject>(
-          "SELECT * FROM objects WHERE namespace=? AND key>? AND key<? ORDER BY key LIMIT 128",
+          `SELECT * FROM objects o WHERE namespace=? AND key>? AND key<?
+          AND NOT EXISTS(SELECT 1 FROM archive_checks WHERE target=? AND blob=o.blob_key)
+          ORDER BY key LIMIT 128`,
           ns,
           after,
-          root.slice(0, -1) + "0"
+          root.slice(0, -1) + "0",
+          target
         )
         .toArray();
       let index = 0;
@@ -184,12 +216,7 @@ export class Scan {
         while (index < files.length && group.length < 4) {
           const file = files[index];
           const path = file.key.slice(root.length);
-          if (
-            this.relevant(path) &&
-            !sql
-              .exec("SELECT 1 FROM archive_checks WHERE target=? AND blob=?", target, file.blob_key)
-              .toArray().length
-          ) {
+          if (this.relevant(path)) {
             // Only these independent inputs need a single bounded read without decompression.
             const small =
               file.size <= 256 * 1024 &&
@@ -244,7 +271,43 @@ export class Scan {
     trace?.sample(this.a, path => this.relevant(path));
     return !more;
   }
-  finish<T>(fn: () => T) {
+  retryEnrollment() {
+    this.retry = true;
+  }
+  private rewind() {
+    const { sql, target, ns, root } = this.a;
+    // Repeated replacements before the cursor must not accumulate detached versions.
+    sql.exec(
+      `DELETE FROM archive_checks WHERE target=? AND NOT EXISTS(
+        SELECT 1 FROM objects o WHERE o.blob_key=archive_checks.blob AND o.namespace=?
+      )`,
+      target,
+      ns
+    );
+    sql.exec("UPDATE archive_scan SET cursor=? WHERE target=?", root, target);
+  }
+  private close() {
+    const { sql, target, ns, data } = this.a;
+    if (!this.retry || !this.job.startsWith("enroll/")) {
+      discardScan(sql, target);
+      return;
+    }
+    // A field root also depends on its page and chunks. Rebuild these proofs after repairs.
+    const fields = data + "fields/roots/";
+    sql.exec(
+      `DELETE FROM archive_checks WHERE target=? AND (
+        summary='null' OR summary='{"missing":true}' OR blob IN (
+          SELECT blob_key FROM objects WHERE namespace=? AND key>=? AND key<?
+        )
+      )`,
+      target,
+      ns,
+      fields,
+      fields.slice(0, -1) + "0"
+    );
+    this.rewind();
+  }
+  private finish<T>(fn: () => T) {
     const { db, sql, target, root, ns } = this.a;
     try {
       return db.atomic(() => {
@@ -260,16 +323,16 @@ export class Scan {
         )) {
           if (this.relevant(row.key.slice(root.length))) {
             if (this.a.trace) this.a.trace.transition = "gap";
-            sql.exec("UPDATE archive_scan SET cursor=? WHERE target=?", root, target);
+            this.rewind();
             return pending;
           }
         }
         const result = fn();
-        discardScan(sql, target);
+        this.close();
         return result;
       });
     } catch (error) {
-      discardScan(sql, target);
+      this.close();
       throw error;
     }
   }

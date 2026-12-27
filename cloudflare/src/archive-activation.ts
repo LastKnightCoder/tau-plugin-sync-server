@@ -22,7 +22,7 @@ import {
 } from "./archive-format";
 import { checkEvent, type EventInfo } from "./archive-content";
 import { checkDescriptor, knownFormat } from "./archive-revisions";
-import { Scan, pending } from "./archive-scan";
+import { Scan } from "./archive-scan";
 import { record } from "./protocol";
 
 type Rule = { profile: string; schemaRevision: number };
@@ -175,8 +175,10 @@ function roster(scan: Scan, declared: ReturnType<typeof rules>) {
     const e = enrolled.get(id),
       report = reports.get(id),
       watermark = latest.get(id);
-    if (a.trace && e && report && e.digest !== report.watermark)
-      a.trace.stage = "stale-registration";
+    if (e && report?.watermark && e.digest !== report.watermark) {
+      if (a.trace) a.trace.stage = "stale-registration";
+      scan.retryEnrollment();
+    }
     valid(
       watermark?.profile === s.profile &&
         watermark.schemaRevision === s.schemaRevision &&
@@ -356,6 +358,7 @@ function activate(scan: Scan, r: RequestData, device: string) {
     if (count(e.sequence) > at(highest, e.actor)) highest[e.actor] = e.sequence;
   }
   if (repair || missing.size) {
+    scan.retryEnrollment();
     if (a.trace) {
       a.trace.repairEvents = missing.size;
       a.trace.repairInputs = repair;
@@ -395,6 +398,5 @@ function activate(scan: Scan, r: RequestData, device: string) {
 
 export async function tryActivate(a: Archive, s: Scope, r: RequestData, device: string) {
   const scan = new Scan(a, "enroll/" + digest(canonical(s)), s);
-  if (!(await scan.advance())) return pending;
-  return scan.finish(() => activate(scan, r, device));
+  return scan.run(() => activate(scan, r, device));
 }

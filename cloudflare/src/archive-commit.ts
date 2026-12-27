@@ -15,7 +15,7 @@ import {
 } from "./archive-format";
 import { blocked, boundary, member, tail } from "./archive-ledger";
 import { readyFormat } from "./archive-revisions";
-import { pending, Scan } from "./archive-scan";
+import { Scan } from "./archive-scan";
 import type { PageInfo } from "./archive-content";
 import { record } from "./protocol";
 
@@ -227,8 +227,7 @@ export async function commit(a: Archive, r: RequestData, access: Access) {
   }
   const { task } = current();
   const scan = new Scan(a, "commit/" + id, s, task.objects);
-  if (!(await scan.advance())) return pending;
-  return scan.finish(() => {
+  return scan.run(() => {
     const { l, task } = current();
     const clock = boundary(a, l, task.candidate);
     const verified = closure(scan, task, id);

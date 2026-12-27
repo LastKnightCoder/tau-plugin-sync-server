@@ -346,6 +346,212 @@ export function archiveContracts(current: () => App) {
       );
     });
 
+    it("shares in-flight inspection but requires another device to confirm its own result", async () => {
+      const app = current(),
+        lib = library(app, "shared"),
+        desk = device(),
+        phone = device(),
+        members = ["desk", "phone"];
+      await lib.seed();
+      const frame = lib.event("desk", "1", "1"),
+        applied = { desk: "1" };
+      await lib.write(frame.key, frame.body);
+      const first = await lib.watermark("desk", "1", applied);
+      const second = await lib.watermark("phone", "1", applied);
+      expect((await lib.enroll("desk", first, desk, members)).active).toBe(false);
+      const { target } = await lib.capability();
+      const [{ blob_key: blob }] = await app.sql(
+        "SELECT blob_key FROM objects WHERE key=?",
+        frame.key
+      );
+      await app.control({ action: "holdReads", blobs: [blob] });
+      const scanning = lib.enroll("phone", second, phone, members);
+      let waiting;
+      try {
+        await vi.waitFor(async () =>
+          expect(await app.control({ action: "readAttempts" })).toEqual({ [String(blob)]: 1 })
+        );
+        const digest = await lib.watermark("desk", "2", applied);
+        waiting = app.request("/v1/archive", {
+          method: "POST",
+          headers: credentials(desk),
+          body: encode({
+            command: "enroll",
+            scope: lib.scope,
+            target,
+            actor: "desk",
+            digest,
+            members,
+          }),
+        });
+        await vi.waitFor(async () =>
+          expect(await app.sql("SELECT digest FROM archive_enrollment WHERE actor='desk'")).toEqual(
+            [{ digest }]
+          )
+        );
+        const other = library(app, "separate");
+        await other.seed();
+        expect(
+          (await other.enroll("mobile", await other.watermark("mobile"), device())).active
+        ).toBe(true);
+        expect(await app.control({ action: "readAttempts" })).toEqual({ [String(blob)]: 1 });
+      } finally {
+        await app.control({ action: "releaseReads" });
+      }
+      expect((await waiting).status).toBe(202);
+      expect(await scanning).toMatchObject({ active: true });
+      expect((await lib.read()).members).toEqual(members);
+      await lib.request({ command: "status", target, root: lib.root, actor: "desk" }, phone, 403);
+    });
+
+    it.each(["complete", "replace", "expire"])(
+      "rechecks checkpoint repairs after interruption (%s)",
+      async mode => {
+        const app = current(),
+          lib = library(app, "repair"),
+          owner = device();
+        const page = encode([{ ref: { table: "folders", key: "key", birth: "seed" }, fields: {} }]);
+        const part = { hash: sha(page), rows: 1, bytes: page.length, rawBytes: page.length };
+        const path = lib.checkpoint.replace(
+          "checkpoint.json",
+          "checkpoint-parts/" + part.hash + ".bin"
+        );
+        await lib.write(
+          lib.checkpoint,
+          encode({
+            format: "checkpoint-pages-zlib-v1",
+            header: lib.header,
+            rowCount: 1,
+            parts: [part],
+          })
+        );
+        const proof = await lib.watermark("desk");
+        expect(await lib.enroll("desk", proof, owner)).toMatchObject({
+          active: false,
+          repair: true,
+        });
+        const cached = () => app.sql("SELECT blob FROM archive_checks");
+        expect((await cached()).length).toBeGreaterThan(0);
+        if (mode === "expire") {
+          const [{ expires }] = await app.sql("SELECT expires FROM archive_scan");
+          const alarm = await app.control<number | null>({ action: "alarmAt" });
+          expect(alarm).not.toBeNull();
+          expect(alarm).toBeLessThanOrEqual(Number(expires));
+          await app.control({ action: "advanceClock", advanceMs: 61 * 60000 });
+          await app.control({ action: "alarm" });
+          expect(await cached()).toEqual([]);
+          expect(await app.sql("SELECT job FROM archive_scan")).toEqual([]);
+          expect((await lib.capability()).active).toBe(false);
+          return;
+        }
+        await restart(app);
+        if (mode === "replace") {
+          const key = "/v1/objects/" + lib.checkpoint;
+          expect((await app.request(key, { method: "DELETE" })).status).toBe(200);
+          await lib.write(lib.checkpoint, "changed checkpoint");
+        }
+        await lib.write(path, page);
+        expect((await lib.enroll("desk", proof, owner)).active).toBe(mode === "complete");
+        if (mode === "complete") {
+          const traces = (await app.control<string[]>({ action: "logs" })).map(line =>
+            JSON.parse(line)
+          );
+          expect(traces.filter(t => t.command === "enroll").at(-1)).toMatchObject({
+            reads: 1,
+            files: { checkpoints: 1 },
+          });
+        }
+        expect(await cached()).toEqual([]);
+      }
+    );
+
+    it("drops detached checks when a replacement arrives behind the cursor", async () => {
+      const app = current(),
+        lib = library(app, "rewind"),
+        owner = device();
+      await lib.seed();
+      const frames = Array.from({ length: 40 }, (_, n) =>
+        lib.event("desk", String(n + 1), String(n + 1))
+      );
+      for (const f of frames) await lib.write(f.key, f.body);
+      const digest = await lib.watermark("desk", "1", { desk: String(frames.length) });
+      const { target } = await lib.capability();
+      const next = () =>
+        app.request("/v1/archive", {
+          method: "POST",
+          headers: credentials(owner),
+          body: encode({
+            command: "enroll",
+            scope: lib.scope,
+            target,
+            actor: "desk",
+            digest,
+            members: ["desk"],
+          }),
+        });
+      expect((await next()).status).toBe(202);
+      const [{ key, blob_key }] = await app.sql(
+        "SELECT key,blob_key FROM objects JOIN archive_checks ON blob=blob_key WHERE key LIKE '%/events/%' LIMIT 1"
+      );
+      const frame = frames.find(f => f.key === key)!;
+      expect((await app.request("/v1/objects/" + frame.key, { method: "DELETE" })).status).toBe(
+        200
+      );
+      await lib.write(frame.key, frame.body);
+      expect((await next()).status).toBe(202);
+      expect(await app.sql("SELECT 1 FROM archive_checks WHERE blob=?", String(blob_key))).toEqual(
+        []
+      );
+      expect((await lib.enroll("desk", digest, owner)).active).toBe(true);
+    });
+
+    it("rechecks a field root after a missing chunk is supplied", async () => {
+      const app = current(),
+        lib = library(app, "field-repair"),
+        owner = device();
+      const prefix = lib.data + "fields/";
+      const chunks = ["a".repeat(1024 * 1024), "z"];
+      const index = encode(["tau.field-parts@1", chunks.map(c => [String(c.length), sha(c)])]);
+      const whole = chunks.join("");
+      const root = encode([
+        "tau.field@1",
+        "canonical-field-json@1",
+        String(whole.length),
+        sha(whole),
+        [["2", sha(index)]],
+      ]);
+      const id = sha(root);
+      await lib.write(prefix + "roots/" + id + ".bin", root);
+      await lib.write(prefix + "pages/" + sha(index) + ".bin", index);
+      const put = (part: string) => lib.write(prefix + "chunks/" + sha(part) + ".bin", part);
+      await put(chunks[0]);
+      const page = encode([
+        {
+          ref: { table: "folders", key: "f", birth: "seed" },
+          fields: { body: { value: { $tauField: id } } },
+        },
+      ]);
+      const part = { hash: sha(page), rows: 1, bytes: page.length, rawBytes: page.length };
+      await lib.write(
+        lib.checkpoint.replace("checkpoint.json", "checkpoint-parts/" + part.hash + ".bin"),
+        page
+      );
+      await lib.write(
+        lib.checkpoint,
+        encode({
+          format: "checkpoint-pages-zlib-v1",
+          header: lib.header,
+          rowCount: 1,
+          parts: [part],
+          fieldRoots: [id],
+        })
+      );
+      const proof = await lib.watermark("desk");
+      expect(await lib.enroll("desk", proof, owner)).toMatchObject({ active: false, repair: true });
+      await put(chunks[1]);
+      expect(await lib.enroll("desk", proof, owner)).toMatchObject({ active: true });
+    });
+
     it("distinguishes resumed scans and rejected registrations without exposing library or device values", async () => {
       const app = current(),
         source = "private-source-canary",
@@ -375,7 +581,8 @@ export function archiveContracts(current: () => App) {
         t => t.outcome === "rejected" && t.stage === "stale-registration"
       );
       expect(rejected).toBeGreaterThan(0);
-      expect(traces[rejected + 1].transition).toBe("start");
+      const retried = traces.slice(rejected + 1);
+      expect(retried.reduce((total, t) => total + t.reads, 0)).toBeLessThan(first.checked);
       expect(traces.at(-1).outcome).toBe("activated");
       for (const value of [
         source,

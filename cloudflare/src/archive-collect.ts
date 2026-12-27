@@ -15,7 +15,7 @@ import {
 } from "./archive-format";
 import { blocked, member } from "./archive-ledger";
 import { knownFormat } from "./archive-revisions";
-import { pending, Scan } from "./archive-scan";
+import { Scan } from "./archive-scan";
 import type { Access, Archive, RequestData } from "./archive";
 
 // Reconstruct liveness on the service. No command supplies a deletion list.
@@ -45,8 +45,7 @@ export async function collect(a: Archive, r: RequestData, access: Access) {
   const empty = { deleted: 0, bytes: 0 };
   if (initial.reclaimed) return empty;
   const scan = new Scan(a, "collect/" + initial.parent, s, committed.task.objects);
-  if (!(await scan.advance())) return pending;
-  return scan.finish(() => {
+  return scan.run(() => {
     const { l, h, committed } = current();
     if (h.reclaimed) return empty;
     const { live, frames, clock } = closure(scan, committed.task, h.parent);

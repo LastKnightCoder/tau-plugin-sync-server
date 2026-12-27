@@ -134,10 +134,15 @@ export class SyncHub extends DurableObject<Env> {
     return this.ctx.storage.sql.exec("SELECT 1 AS ready").one().ready === 1;
   }
   async archive(namespace: string, body: unknown, access: Access) {
-    const reply = await archiveRequest(this.metadata, this.env.BLOBS, namespace, body, access);
-    if (record(reply.value) && "deleted" in reply.value && reply.value.deleted) this.broadcast(namespace);
-    if (reply.status === 202 || (record(body) && body.command === "collect")) await this.schedule();
-    return reply;
+    try {
+      const reply = await archiveRequest(this.metadata, this.env.BLOBS, namespace, body, access);
+      if (record(reply.value) && "deleted" in reply.value && reply.value.deleted) this.broadcast(namespace);
+      return reply;
+    } finally {
+      // Even a single-batch repair response or a failed R2 read can leave a resumable scan.
+      if (record(body) && (body.command === "collect" || body.command === "enroll" || body.command === "commit"))
+        await this.schedule();
+    }
   }
   async beginUpload(namespace: string): Promise<string> {
     const blob = this.metadata.beginUpload(namespace);

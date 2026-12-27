@@ -10,7 +10,7 @@
 
 已登记设备在日常同步中逐台确认，离线设备不会因超时被移除。所有设备就绪后，服务先核实起始快照、设备记录和原始事件。旧快照已裁剪的资料库可能需要补传缺件。原件不足或同一设备发生凭据冲突时保留原有材料。切换按资料库进行，只有已登记的设备可以继续写入。首次登记沿用原空间的信任关系，请只向可信设备提供令牌。已切换的资料库请勿降级到不支持归档的 Worker。
 
-归档和回收会增加 R2 读取、Durable Object 请求与 SQLite 读写。检查分多次请求进行，单个大字段及最终事务仍受运行环境的内存、CPU 与子请求限制。资源不足时检查无法完成，请查看 [Workers 限额](https://developers.cloudflare.com/workers/platform/limits/) 与 [Durable Objects 限额](https://developers.cloudflare.com/durable-objects/platform/limits/)。无需新增绑定、外部数据库或定时任务。
+归档和回收会增加 R2 读取、Durable Object 请求与 SQLite 读写。同一资料库的多个设备共用核验进度，分别确认授权和结果。小型事件和设备记录可并发读取。补传或更新过期的登记后，服务复用未变化的独立对象核验结果，重查分片依赖和当前目录。核验进度在一小时没有续查后过期。单个大字段及最终事务仍受运行环境的内存、CPU 与子请求限制。资源不足时检查无法完成，请查看 [Workers 限额](https://developers.cloudflare.com/workers/platform/limits/) 与 [Durable Objects 限额](https://developers.cloudflare.com/durable-objects/platform/limits/)。无需新增绑定、外部数据库或定时任务。
 
 ## 用自己的域名部署：五步
 
