@@ -119,14 +119,23 @@ export class SyncServerProvider implements SyncProvider {
       response = await next();
     }
     if (!response.ok) {
+      if ((command === "status" || check) && response.status === 403) {
+        const rejected = await this.json<unknown>(response).catch(() => undefined);
+        if (
+          rejected &&
+          typeof rejected === "object" &&
+          !Array.isArray(rejected) &&
+          Reflect.get(rejected, "error") === "archive_join_expired"
+        )
+          throw new Error("REPLICA_ARCHIVE_JOIN_EXPIRED");
+        throw new Error("REPLICA_ARCHIVE_DEVICE_UNREGISTERED");
+      }
       await response.body?.cancel().catch(() => undefined);
       if (probe && [404, 405, 501].includes(response.status)) return { archive: 0 };
       if (check && [404, 405, 409, 501].includes(response.status)) {
         this.roundCheck = false;
         return { unsupported: true };
       }
-      if ((command === "status" || check) && response.status === 403)
-        throw new Error("REPLICA_ARCHIVE_DEVICE_UNREGISTERED");
       if (command === "collect" && response.status === 403)
         throw new Error("REPLICA_DELETE_FORBIDDEN");
       throw new Error(`SYNC_HTTP_${response.status}`);

@@ -1,4 +1,5 @@
 import { build } from "esbuild";
+import { fileURLToPath } from "node:url";
 import { Miniflare, Log, LogLevel, convertV4MiniflareOptions } from "miniflare";
 import type { Variables } from "../src/config";
 
@@ -9,7 +10,7 @@ let bundle: string | undefined;
 export async function runtime(variables: Variables = {}) {
   bundle ??= (
     await build({
-      entryPoints: [new URL("worker.ts", import.meta.url).pathname],
+      entryPoints: [fileURLToPath(new URL("worker.ts", import.meta.url).href)],
       bundle: true,
       define: { TAU_ARCHIVE_DIAGNOSTICS: "true" },
       write: false,

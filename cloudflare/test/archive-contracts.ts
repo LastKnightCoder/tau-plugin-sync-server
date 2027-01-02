@@ -833,11 +833,20 @@ export function archiveContracts(current: () => App) {
       expect((await lib.put(late.key, late.body, pending)).status).toBe(403);
       const head = await lib.read();
       expect(head).toMatchObject({ blocked: false, members: ["desk", "phone"] });
-      await lib.request(
-        { command: "status", root: lib.root, target: head.target, actor: "tablet" },
-        pending,
-        403
-      );
+      const status = { command: "status", root: lib.root, target: head.target, actor: "tablet" };
+      const { cursor } = (await (await app.request("/v1/changes")).json()) as { cursor: string };
+      const check = { command: "check", scope, target: head.target, actor: "tablet", cursor };
+      for (const request of [status, check]) {
+        expect(await lib.request(request, pending, 403)).toEqual({ error: "archive_join_expired" });
+        for (const credential of [undefined, device(), owner]) {
+          const denied = await lib.request(request, credential, 403);
+          expect(denied).toEqual({ error: expect.any(String) });
+          expect(denied.error).not.toBe("archive_join_expired");
+        }
+        expect(await lib.request({ ...request, target: sha("elsewhere") }, pending, 403)).toEqual({
+          error: "archive_forbidden",
+        });
+      }
       await lib.request(register, device(), 403);
       await lib.request({ ...register, actor: "someone-else" }, pending, 403);
       const task = { ...claim("desk"), revision: head.revision };
@@ -852,12 +861,43 @@ export function archiveContracts(current: () => App) {
       await lib.request({ ...register, pin }, pending);
       await lib.watermark("tablet", "1", { desk: "1" }, {}, pending);
       await lib.request({ ...register, pin }, pending);
+      expect(await lib.request(status, pending)).toMatchObject({ active: true });
+      expect(await lib.request(check, pending)).toMatchObject({
+        active: true,
+        head: { members: ["desk", "phone", "tablet"] },
+      });
       await advance(45);
       expect(await lib.read()).toMatchObject({
         blocked: false,
         members: ["desk", "phone", "tablet"],
       });
     });
+    it("renews only an active temporary device during long local preparation", async () => {
+      const app = current(),
+        { lib } = await activated(app, "preparing-registration");
+      const pending = device();
+      const { target } = await lib.capability();
+      const register = { command: "register", scope: lib.scope, actor: "tablet" };
+      const status = { command: "status", root: lib.root, target, actor: "tablet" };
+      const advance = (minutes: number) =>
+        app.control({ action: "advanceClock", advanceMs: minutes * 60_000 });
+      await lib.request(register, pending);
+      for (const minute of [10, 20, 30]) {
+        await advance(minute);
+        expect(await lib.request(status, pending)).toMatchObject({ active: true, joining: true });
+      }
+      await advance(46);
+      expect(await lib.request(status, pending, 403)).toEqual({ error: "archive_join_expired" });
+      expect((await lib.read()).members).not.toContain("tablet");
+      await lib.request(register, pending);
+      await lib.watermark("tablet", "1", { desk: "1" }, {}, pending);
+      const settled = await lib.request(status, pending);
+      expect(settled.active).toBe(true);
+      expect(settled.joining).not.toBe(true);
+      await advance(90);
+      expect(await lib.request(status, pending)).toMatchObject({ active: true });
+    });
+
     it("gives legacy joins time to finish and preserves writes and active field uploads", async () => {
       const app = current(),
         { lib } = await activated(app, "upgraded-registration");

@@ -20,10 +20,11 @@ import (
 )
 
 var (
-	ErrArchiveInvalid = errors.New("archive_invalid")
-	ErrArchiveDenied  = errors.New("archive_forbidden")
-	archiveDigest     = regexp.MustCompile(`^[0-9a-f]{64}$`)
-	archiveRound      = regexp.MustCompile(`^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$`)
+	ErrArchiveInvalid     = errors.New("archive_invalid")
+	ErrArchiveDenied      = errors.New("archive_forbidden")
+	ErrArchiveJoinExpired = errors.New("archive_join_expired")
+	archiveDigest         = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	archiveRound          = regexp.MustCompile(`^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$`)
 )
 
 func archiveHash(b []byte) string {

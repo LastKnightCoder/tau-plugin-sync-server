@@ -642,6 +642,8 @@ func (a *API) archive(w http.ResponseWriter, r *http.Request, ns string) {
 	}
 	if err != nil {
 		switch {
+		case errors.Is(err, metadata.ErrArchiveJoinExpired):
+			a.fail(w, 403, "archive_join_expired")
 		case errors.Is(err, metadata.ErrArchiveDenied):
 			a.fail(w, 403, "archive_forbidden")
 		case errors.Is(err, metadata.ErrArchiveInvalid):

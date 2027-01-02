@@ -379,6 +379,9 @@ func (i *SQLiteIndex) Archive(ctx context.Context, ns string, raw []byte) (any, 
 		if l.retiredDevice(credential, r.Actor) {
 			return map[string]bool{"active": true, "retired": true}, Mutation{}, nil
 		}
+		if l.expiredDevice(credential, r.Actor) {
+			return nil, Mutation{}, ErrArchiveJoinExpired
+		}
 		if !l.activeDevice(credential, r.Actor) {
 			return nil, Mutation{}, ErrArchiveDenied
 		}

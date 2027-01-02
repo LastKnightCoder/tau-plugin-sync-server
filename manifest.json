@@ -15,9 +15,9 @@
       "description": "Sync your devices through a self-hosted object server with realtime notifications."
     }
   },
-  "version": "0.3.1",
+  "version": "0.3.2",
   "targets": {
-    "desktop": { "minAppVersion": "0.77.0" },
+    "desktop": { "minAppVersion": "0.80.1" },
     "android": { "minAppVersion": "0.12.0" },
     "ios": { "minAppVersion": "0.12.0" }
   }

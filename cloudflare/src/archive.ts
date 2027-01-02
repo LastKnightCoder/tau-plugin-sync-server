@@ -202,6 +202,13 @@ export class Archive {
           (!issuer || issuer === r.actor)
         )
           return { active: true, retired: true };
+        if (
+          r.command !== "enroll" &&
+          issuer === r.actor &&
+          !state.retired.includes(r.actor) &&
+          !state.head.members.includes(issuer)
+        )
+          throw new ProtocolError(403, "archive_join_expired");
         allow(issuer === r.actor && state.head.members.includes(issuer));
         if (r.command === "check") {
           // No await between membership, head and cursor reads in this Durable Object.
@@ -212,6 +219,14 @@ export class Archive {
           if ("error" in batch) throw new ProtocolError(400, batch.error);
           return { active: true, head, batch };
         }
+        const id = r.actor,
+          expires = state.joinExpires;
+        if (r.command === "status" && expires && Object.hasOwn(expires, id))
+          return this.db.atomic(() => {
+            expires[id] = Date.now() + archiveJoinLeaseMs;
+            this.save(state);
+            return { active: true, accepted: true, joining: true };
+          });
         return { active: true, accepted: true };
       }
       if (r.command === "status") return { active: false };

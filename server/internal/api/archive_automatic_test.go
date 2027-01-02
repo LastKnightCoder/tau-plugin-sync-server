@@ -451,8 +451,26 @@ func TestAutomaticArchiveExpiresOnlyAbandonedRegistrations(t *testing.T) {
 	// The very first late request may itself be a write, with no prior read to expire the join.
 	lib.putAs(t, phone, path, peer, 403)
 	check(false, "writer")
-	if got := lib.requestWithDevice(t, phone, map[string]any{"command": "status", "actor": "phone", "root": lib.root, "target": target}).StatusCode; got != 403 {
-		t.Fatalf("expired status returned %d", got)
+	cursor := lib.changes(t, "").Cursor
+	for _, command := range []string{"status", "check"} {
+		for _, test := range []struct {
+			credential string
+			actor      string
+			space      string
+			expired    bool
+		}{{phone, "phone", target, true}, {testDevice(t), "phone", target, false}, {"", "phone", target, false}, {phone, "other", target, false}, {phone, "phone", testDevice(t), false}} {
+			request := map[string]any{"command": command, "actor": test.actor, "root": lib.root, "scope": lib.scope, "target": test.space, "cursor": cursor}
+			response := lib.requestWithDevice(t, test.credential, request)
+			var payload map[string]any
+			err := json.NewDecoder(response.Body).Decode(&payload)
+			response.Body.Close()
+			if response.StatusCode != http.StatusForbidden || err != nil || len(payload) != 1 || payload["error"] == nil {
+				t.Fatalf("%s returned status %d and payload %v", command, response.StatusCode, payload)
+			}
+			if (payload["error"] == "archive_join_expired") != test.expired {
+				t.Fatalf("%s misclassified an expired registration: %v", command, payload)
+			}
+		}
 	}
 	register(testDevice(t), "phone", 403)
 	register(phone, "other", 403)
@@ -460,6 +478,12 @@ func TestAutomaticArchiveExpiresOnlyAbandonedRegistrations(t *testing.T) {
 	lib.putAs(t, phone, path, peer, 200)
 	register(phone, "phone", 200)
 	check(false, "phone", "writer")
+	response := lib.requestWithDevice(t, phone, map[string]any{"command": "status", "actor": "phone", "root": lib.root, "target": target})
+	var restored struct{ Active bool }
+	if response.StatusCode != http.StatusOK || json.NewDecoder(response.Body).Decode(&restored) != nil || !restored.Active {
+		t.Fatal("original device did not resume after its progress was uploaded")
+	}
+	response.Body.Close()
 
 	staged, written := testDevice(t), testDevice(t)
 	register(staged, "staged", 200)
@@ -473,6 +497,54 @@ func TestAutomaticArchiveExpiresOnlyAbandonedRegistrations(t *testing.T) {
 	lib.putAs(t, written, "data/epoch-1/events/"+testDigest(frame)+".bin", frame, 200)
 	elapsed.Store(int64(42 * time.Minute))
 	check(true, "phone", "staged", "writer", "written")
+}
+
+func TestTemporaryDeviceStatusRenewsLongPreparationWithoutRevivingExpiredMembers(t *testing.T) {
+	lib := seedOrdinaryLibrary(t)
+	var elapsed atomic.Int64
+	start := time.Now()
+	lib.api.Index.(*index.SQLiteIndex).Now = func() time.Time { return start.Add(time.Duration(elapsed.Load())) }
+	lib.enroll(t, testDevice(t), "writer", lib.watermark(t, "writer", "writer", "1"), "writer")
+	target, _ := lib.capability(t)
+	phone := testDevice(t)
+	register := func() {
+		t.Helper()
+		if response := lib.requestWithDevice(t, phone, map[string]any{"command": "register", "scope": lib.scope, "actor": "phone"}); response.StatusCode != http.StatusOK {
+			t.Fatalf("registration failed: %d", response.StatusCode)
+		}
+	}
+	status := func(code int) map[string]any {
+		t.Helper()
+		response := lib.requestWithDevice(t, phone, map[string]any{"command": "status", "root": lib.root, "target": target, "actor": "phone"})
+		defer response.Body.Close()
+		var payload map[string]any
+		if response.StatusCode != code || json.NewDecoder(response.Body).Decode(&payload) != nil {
+			t.Fatalf("status failed: %d", response.StatusCode)
+		}
+		return payload
+	}
+	register()
+	for _, minute := range []time.Duration{10, 20, 30} {
+		elapsed.Store(int64(minute * time.Minute))
+		payload := status(http.StatusOK)
+		if payload["active"] != true || payload["joining"] != true {
+			t.Fatalf("active temporary device was not renewed: %v", payload)
+		}
+	}
+	elapsed.Store(int64(46 * time.Minute))
+	if payload := status(http.StatusForbidden); len(payload) != 1 || payload["error"] != "archive_join_expired" {
+		t.Fatalf("expired device was revived: %v", payload)
+	}
+	register()
+	peer := lib.watermarkBody(t, "phone", "phone", "1")
+	lib.putAs(t, phone, "peers/"+testDigest([]byte("phone"))+"/"+testDigest(peer)+".json", peer, http.StatusOK)
+	if payload := status(http.StatusOK); payload["active"] != true || payload["joining"] == true {
+		t.Fatalf("settled progress did not end temporary registration: %v", payload)
+	}
+	elapsed.Store(int64(90 * time.Minute))
+	if payload := status(http.StatusOK); payload["active"] != true {
+		t.Fatal("settled device lost membership")
+	}
 }
 
 func TestUnmanagedArchivePathsStillNotify(t *testing.T) {

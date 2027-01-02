@@ -32,14 +32,11 @@ const network: PluginWebSocket = {
 };
 beforeAll(async () => {
   directory = await mkdtemp(join(tmpdir(), "tau-sync-plugin-"));
-  await promisify(execFile)(
-    "go",
-    ["build", "-o", join(directory, "server"), "./cmd/tau-sync-server"],
-    {
-      cwd: fileURLToPath(new URL("../server", import.meta.url)),
-      env: { ...process.env, CGO_ENABLED: "0" },
-    }
-  );
+  const executable = join(directory, process.platform === "win32" ? "server.exe" : "server");
+  await promisify(execFile)("go", ["build", "-o", executable, "./cmd/tau-sync-server"], {
+    cwd: fileURLToPath(new URL("../server", import.meta.url)),
+    env: { ...process.env, CGO_ENABLED: "0" },
+  });
   const probe = createServer();
   await new Promise<void>(resolve => probe.listen(0, "127.0.0.1", resolve));
   const address = probe.address();
@@ -49,7 +46,7 @@ beforeAll(async () => {
     probe.close(error => (error ? reject(error) : resolve()))
   );
   url = `http://127.0.0.1:${port}/`;
-  server = spawn(join(directory, "server"), [], {
+  server = spawn(executable, [], {
     env: {
       ...process.env,
       TAU_SYNC_ADDR: `127.0.0.1:${port}`,
@@ -139,15 +136,17 @@ it("合并检查保留身份和网络错误，服务回滚时才退回原接口"
   const check = () => client.archive({ command: "check", target, actor: "desk", cursor: "old" });
   await expect(check()).rejects.toThrow("REPLICA_ARCHIVE_INVALID");
   for (const retired of ["true", 1, null]) {
-    response = () => Response.json({
-      active: true,
-      retired,
-      head: { target },
-      batch: { cursor: "new", changes: [] },
-    });
+    response = () =>
+      Response.json({
+        active: true,
+        retired,
+        head: { target },
+        batch: { cursor: "new", changes: [] },
+      });
     await expect(check()).rejects.toThrow("REPLICA_ARCHIVE_INVALID");
   }
-  response = () => Response.json({ active: true, head: {}, batch: { cursor: "new", changes: [{}] } });
+  response = () =>
+    Response.json({ active: true, head: {}, batch: { cursor: "new", changes: [{}] } });
   await expect(check()).rejects.toThrow("SYNC_CHANGES_INVALID");
   for (const status of [401, 403, 503]) {
     response = () => new Response(null, { status });
@@ -157,8 +156,37 @@ it("合并检查保留身份和网络错误，服务回滚时才退回原接口"
   }
   response = () => new Response(null, { status: 409 });
   expect(await check()).toEqual({ unsupported: true });
-  expect(await client.archive({ command: "status", target, root: capability.root, actor: "desk" }))
-    .toEqual({ active: true });
+  expect(
+    await client.archive({ command: "status", target, root: capability.root, actor: "desk" })
+  ).toEqual({ active: true });
+});
+
+it.each(["status", "check"])("%s 只将服务明确确认的临时登记过期映射为可恢复错误", async command => {
+  const target = "b".repeat(64);
+  let body: string | null = null;
+  const client = createSyncServerProvider(
+    { url: "https://sync.example/", token },
+    async (_, init) => {
+      const request = JSON.parse(String(init?.body));
+      if (request.command === "capability")
+        return Response.json({ automatic: true, archive: 1, target, syncCheck: 1 });
+      return new Response(body, { status: 403 });
+    },
+    network
+  );
+  await client.archive({ ...capability, roundCheck: 1 });
+  client.bindArchiveDevice(randomBytes(32).toString("hex"));
+  const request = () =>
+    client.archive({ command, target, actor: "desk", root: capability.root, cursor: "old" });
+  body = JSON.stringify({ error: "archive_join_expired" });
+  await expect(request()).rejects.toThrow("REPLICA_ARCHIVE_JOIN_EXPIRED");
+  for (body of [
+    null,
+    "not-json",
+    JSON.stringify({ error: "archive_forbidden" }),
+    JSON.stringify({ error: { code: "archive_join_expired" } }),
+  ])
+    await expect(request()).rejects.toThrow("REPLICA_ARCHIVE_DEVICE_UNREGISTERED");
 });
 
 it("本轮证明绑定挑战、对象名和完整字节，旧服务的 ETag 不充当证明", async () => {

@@ -157,11 +157,22 @@ func (i *SQLiteIndex) automatic(ctx context.Context, tx *sql.Tx, ns string, r ar
 			if r.Command == "status" && l.retiredDevice(credential, r.Actor) {
 				return nil, map[string]bool{"active": true, "retired": true}, nil
 			}
+			if r.Command == "status" && l.expiredDevice(credential, r.Actor) {
+				return nil, nil, ErrArchiveJoinExpired
+			}
 			if !l.activeDevice(credential, r.Actor) {
 				return nil, nil, ErrArchiveDenied
 			}
 			if r.Command == "status" {
-				return nil, map[string]bool{"active": true}, nil
+				reply := map[string]bool{"active": true}
+				if _, joining := l.JoinExpires[r.Actor]; joining {
+					l.JoinExpires[r.Actor] = i.Now().Add(archiveJoinLease).UnixMilli()
+					if err = s.save(tx, l); err != nil {
+						return nil, nil, err
+					}
+					reply["joining"] = true
+				}
+				return nil, reply, nil
 			}
 			if !l.sameLibrary(r.Scope) {
 				return nil, nil, ErrArchiveInvalid
@@ -187,6 +198,10 @@ func (l *archiveLedger) retiredDevice(credential, actor string) bool {
 
 func (l *archiveLedger) activeDevice(credential, actor string) bool {
 	return actor != "" && l.Credentials[credential] == actor && l.member(actor)
+}
+
+func (l *archiveLedger) expiredDevice(credential, actor string) bool {
+	return actor != "" && l.Credentials[credential] == actor && !l.Retired[actor] && !l.member(actor)
 }
 
 func (s *archiveStore) enroll(ctx context.Context, tx *sql.Tx, credential string, r archiveRequest, target string, now int64) (enrollmentReply, error) {
